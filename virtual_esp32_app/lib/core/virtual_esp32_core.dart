@@ -167,6 +167,7 @@ class VirtualEsp32Core extends ChangeNotifier {
 
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
+    if (_disposed) return;
     _loadNvs();
     latestTelemetry = _buildTelemetryPacket();
     addLog(
