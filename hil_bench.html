@@ -123,12 +123,12 @@
         <button onclick="setCascade('REVERSE')">Reverse R-B-Y</button>
         <button onclick="setCascade('OVERVOLT')">Over-V</button>
       </div>
-      <div class="between"><span class="lbl">Phase R Peak (IO1)</span><span class="val" id="vR">1365</span></div>
-      <input type="range" id="sR" min="0" max="1850" value="1365" oninput="syncSensorSliders()" />
-      <div class="between"><span class="lbl">Phase Y Peak (IO2)</span><span class="val" id="vY">1358</span></div>
-      <input type="range" id="sY" min="0" max="1850" value="1358" oninput="syncSensorSliders()" />
-      <div class="between"><span class="lbl">Phase B Peak (IO3)</span><span class="val" id="vB">1372</span></div>
-      <input type="range" id="sB" min="0" max="1850" value="1372" oninput="syncSensorSliders()" />
+      <div class="between"><span class="lbl">Phase R-N Voltage (IO1)</span><span class="val" id="vR">1365</span></div>
+      <input type="range" id="sR" min="0" max="300" value="230" oninput="syncSensorSliders()" />
+      <div class="between"><span class="lbl">Phase Y-N Voltage (IO2)</span><span class="val" id="vY">1358</span></div>
+      <input type="range" id="sY" min="0" max="300" value="230" oninput="syncSensorSliders()" />
+      <div class="between"><span class="lbl">Phase B-N Voltage (IO3)</span><span class="val" id="vB">1372</span></div>
+      <input type="range" id="sB" min="0" max="300" value="230" oninput="syncSensorSliders()" />
       <div class="between"><span class="lbl">3rd Harmonic % / Noise</span><span class="val" id="vNoise">2% / 12c</span></div>
       <input type="range" id="sNoise" min="0" max="180" value="12" oninput="syncSensorSliders()" />
     </div>
@@ -388,9 +388,9 @@ function setCascade(mode) {
     state.peakR = 1580; state.peakY = 1585; state.peakB = 1590;
     state.gpio[15] = 1; state.gpio[16] = 1; state.gpio[17] = 1;
   }
-  document.getElementById('sR').value = state.peakR;
-  document.getElementById('sY').value = state.peakY;
-  document.getElementById('sB').value = state.peakB;
+  document.getElementById('sR').value = Math.round((state.peakR / 1320) * 230);
+  document.getElementById('sY').value = Math.round((state.peakY / 1320) * 230);
+  document.getElementById('sB').value = Math.round((state.peakB / 1320) * 230);
   buildGpioUi(); buildNtcUi(); syncSensorSliders(); sendPinFrame();
 }
 
@@ -400,9 +400,9 @@ function setZmptPreset(p) {
   if (p === 'SINGLE') { state.peakR = 1360; state.peakY = 0; state.peakB = 1365; }
   if (p === 'CUT') { state.peakR = 0; state.peakY = 0; state.peakB = 0; }
   if (p === 'OVERVOLT') { state.peakR = 1590; state.peakY = 1585; state.peakB = 1600; }
-  document.getElementById('sR').value = state.peakR;
-  document.getElementById('sY').value = state.peakY;
-  document.getElementById('sB').value = state.peakB;
+  document.getElementById('sR').value = Math.round((state.peakR / 1320) * 230);
+  document.getElementById('sY').value = Math.round((state.peakY / 1320) * 230);
+  document.getElementById('sB').value = Math.round((state.peakB / 1320) * 230);
   syncSensorSliders();
 }
 
@@ -435,14 +435,17 @@ function onNtcSlide() {
 }
 
 function syncSensorSliders() {
-  state.peakR = +document.getElementById('sR').value;
-  state.peakY = +document.getElementById('sY').value;
-  state.peakB = +document.getElementById('sB').value;
+  const vR = +document.getElementById('sR').value;
+  const vY = +document.getElementById('sY').value;
+  const vB = +document.getElementById('sB').value;
+  state.peakR = Math.round((vR / 230.0) * 1320);
+  state.peakY = Math.round((vY / 230.0) * 1320);
+  state.peakB = Math.round((vB / 230.0) * 1320);
   state.noise = +document.getElementById('sNoise').value;
   state.battV = (+document.getElementById('sBat').value) / 100.0;
-  document.getElementById('vR').textContent = `${state.peakR} (~${peakToLL(state.peakR)}V LL)`;
-  document.getElementById('vY').textContent = `${state.peakY} (~${peakToLL(state.peakY)}V LL)`;
-  document.getElementById('vB').textContent = `${state.peakB} (~${peakToLL(state.peakB)}V LL)`;
+  document.getElementById('vR').textContent = `${vR}V L-N`;
+  document.getElementById('vY').textContent = `${vY}V L-N`;
+  document.getElementById('vB').textContent = `${vB}V L-N`;
   document.getElementById('vNoise').textContent = `${((state.noise/180)*25).toFixed(0)}% / ${state.noise}c`;
   document.getElementById('vBat').textContent = `${state.battV.toFixed(2)}V (ADC ${battVToAdc(state.battV)})`;
 }
