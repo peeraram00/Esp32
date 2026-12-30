@@ -1,0 +1,718 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>NexMotor HIL Web Bench (Sensors + 4G Modem)</title>
+<style>
+  :root {
+    --bg: #070a0f; --card: #0f151e; --alt: #161f2d; --border: #233044;
+    --text: #e6edf3; --muted: #8a9bb0; --cyan: #06b6d4;
+    --green: #10b981; --amber: #f59e0b; --red: #f43f5e; --violet: #a78bfa;
+  }
+  * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-size: 13px; padding-bottom: 18px; }
+  .topbar {
+    position: sticky; top: 0; z-index: 20; background: var(--card);
+    border-bottom: 1px solid var(--border); padding: 8px 10px;
+  }
+  .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 7px; }
+  .tab-btn {
+    padding: 8px; border-radius: 9px; border: 1px solid var(--border);
+    background: var(--alt); color: var(--muted); font-weight: 800; font-size: 12px; cursor: pointer;
+  }
+  .tab-btn.active { background: #102a36; border-color: var(--cyan); color: var(--cyan); }
+  .wrap { padding: 10px; }
+  .pane { display: none; }
+  .pane.active { display: block; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 10px; margin-bottom: 10px; }
+  .title { font-size: 10.5px; font-weight: 800; color: var(--muted); letter-spacing: 0.4px; margin-bottom: 8px; text-transform: uppercase; }
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .between { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  input[type="text"], input[type="number"], select {
+    background: var(--alt); color: var(--cyan); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 9px; font-family: monospace; font-size: 12px;
+  }
+  input[type="text"] { flex: 1; min-width: 150px; }
+  input[type="range"] { width: 100%; accent-color: var(--cyan); margin: 2px 0 8px; }
+  button {
+    background: var(--alt); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+  }
+  button.primary { background: var(--cyan); color: #041318; border-color: var(--cyan); }
+  button.green { background: var(--green); color: #041a12; border-color: var(--green); }
+  button.red { background: var(--red); color: #fff; border-color: var(--red); }
+  button.active { background: #13303d; border-color: var(--cyan); color: var(--cyan); }
+  .pill {
+    padding: 3px 8px; border-radius: 99px; font-size: 10px; font-weight: 800;
+    border: 1px solid var(--border); background: var(--alt); font-family: monospace;
+  }
+  .pill.ok { color: var(--green); border-color: var(--green); }
+  .pill.bad { color: var(--red); border-color: var(--red); }
+  .pill.warn { color: var(--amber); border-color: var(--amber); }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .grid2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+  .stat { background: var(--alt); border: 1px solid var(--border); border-radius: 8px; padding: 6px; }
+  .stat small { display: block; font-size: 9.5px; color: var(--muted); }
+  .stat b { font-size: 11.5px; font-family: monospace; }
+  canvas { width: 100%; height: 105px; background: #040609; border: 1px solid var(--border); border-radius: 8px; display: block; }
+  .gpio-btn.hi { border-color: var(--green); color: var(--green); }
+  .gpio-btn.lo { border-color: var(--red); color: var(--red); background: rgba(244,63,94,0.14); }
+  .lbl { font-size: 11px; color: var(--muted); }
+  .val { font-size: 11px; font-weight: 700; font-family: monospace; }
+  .logbox {
+    background: #040609; border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px; height: 155px; overflow-y: auto; font-family: monospace; font-size: 10.5px;
+  }
+  .logline { margin-bottom: 3px; word-break: break-all; }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="between">
+    <div style="font-weight:800;font-size:13px;color:var(--cyan)">HIL WEB BENCH (NO APK)</div>
+    <div class="row">
+      <span id="topWirePill" class="pill bad">WIRE: OFF</span>
+      <span id="top4gPill" class="pill bad">4G: OFF</span>
+    </div>
+  </div>
+  <div class="tabs">
+    <button id="tabBtnSensors" class="tab-btn active" onclick="switchTab('sensors')">1. Raw Sensors (8082)</button>
+    <button id="tabBtnModem" class="tab-btn" onclick="switchTab('modem')">2. 4G + GPS Modem (8083)</button>
+  </div>
+</div>
+
+<div class="wrap">
+  <!-- ==================== TAB 1: RAW SENSOR SIMULATOR ==================== -->
+  <div id="pane-sensors" class="pane active">
+    <div class="card">
+      <div class="between" style="margin-bottom:6px">
+        <div class="title" style="margin:0">Virtual Wire Tunnel (ESP32 ADC/GPIO)</div>
+        <span id="sensorConnPill" class="pill bad">DISCONNECTED</span>
+      </div>
+      <div class="row">
+        <input id="sensorWsUrl" type="text" value="ws://127.0.0.1:8082/ws" />
+        <button id="btnSensorConn" class="primary" onclick="toggleSensorWs()">Connect</button>
+      </div>
+      <div id="chipInfo" class="lbl" style="margin-top:6px;font-family:monospace">Waiting for ESP32-S3-N16R8...</div>
+    </div>
+
+    <div class="card">
+      <div class="title">ESP32 Live Output Feedback</div>
+      <div class="grid3">
+        <div class="stat"><small>GPIO21 RELAY</small><b id="outRelay">LOW</b></div>
+        <div class="stat"><small>GPIO38 LOCK</small><b id="outLock">CLEAR</b></div>
+        <div class="stat"><small>SEQ FACTOR</small><b id="outSeq">0</b></div>
+        <div class="stat"><small>CALC L-L VOLTS</small><b id="outVolts">0/0/0V</b></div>
+        <div class="stat"><small>AMPS / PSI</small><b id="outLoad">0.0A / 0 PSI</b></div>
+        <div class="stat"><small>MAX NTC TEMP</small><b id="outTemp">32.0°C</b></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="title">GPIO1–3: ZMPT101B 3-Phase Raw ADC (40 Samples @ 50Hz)</div>
+      <canvas id="scope" width="360" height="105"></canvas>
+      <div class="row" style="margin:8px 0">
+        <button onclick="setZmptPreset('NORMAL')">Normal 412V</button>
+        <button onclick="setZmptPreset('SINGLE')">Single-Ph</button>
+        <button onclick="setZmptPreset('CUT')">Grid Cut</button>
+        <button onclick="setZmptPreset('REVERSE')">Reverse R-B-Y</button>
+        <button onclick="setZmptPreset('OVERVOLT')">Over-V 480V</button>
+      </div>
+      <div class="between"><span class="lbl">Phase R Peak (IO1)</span><span class="val" id="vR">1365</span></div>
+      <input type="range" id="sR" min="0" max="1850" value="1365" oninput="syncSensorSliders()" />
+      <div class="between"><span class="lbl">Phase Y Peak (IO2)</span><span class="val" id="vY">1358</span></div>
+      <input type="range" id="sY" min="0" max="1850" value="1358" oninput="syncSensorSliders()" />
+      <div class="between"><span class="lbl">Phase B Peak (IO3)</span><span class="val" id="vB">1372</span></div>
+      <input type="range" id="sB" min="0" max="1850" value="1372" oninput="syncSensorSliders()" />
+      <div class="between"><span class="lbl">3rd Harmonic % / Noise</span><span class="val" id="vNoise">2% / 12c</span></div>
+      <input type="range" id="sNoise" min="0" max="180" value="12" oninput="syncSensorSliders()" />
+    </div>
+
+    <div class="card">
+      <div class="between" style="margin-bottom:6px">
+        <div class="title" style="margin:0">GPIO4/5/7: CT Load, Water Pipe & LiFePO4</div>
+        <label style="font-size:11px;display:flex;align-items:center;gap:4px">
+          <input type="checkbox" id="autoPhys" checked /> Closed-Loop
+        </label>
+      </div>
+      <div class="row" style="margin-bottom:8px" id="physPresets">
+        <button class="active" onclick="setPhys('NORMAL', this)">Normal</button>
+        <button onclick="setPhys('DRY_RUN', this)">Dry Run</button>
+        <button onclick="setPhys('OVERLOAD', this)">Overload</button>
+        <button onclick="setPhys('VALVE_CLOSED', this)">High PSI</button>
+        <button onclick="setPhys('PIPE_LEAK', this)">Low PSI</button>
+      </div>
+      <div class="between"><span class="lbl">CT Current Raw ADC (IO4)</span><span class="val" id="vCt">0 (0.00A)</span></div>
+      <input type="range" id="sCt" min="0" max="4095" value="0" oninput="manualLoad()" />
+      <div class="between"><span class="lbl">Water Pressure Raw ADC (IO5)</span><span class="val" id="vPsi">0 (0.0 PSI)</span></div>
+      <input type="range" id="sPsi" min="0" max="4095" value="0" oninput="manualLoad()" />
+      <div class="between"><span class="lbl">LiFePO4 Battery (IO7)</span><span class="val" id="vBat">3.32V</span></div>
+      <input type="range" id="sBat" min="250" max="365" value="332" oninput="syncSensorSliders()" />
+    </div>
+
+    <div class="card">
+      <div class="title">GPIO6 (MUX): 11-Channel NTC Thermistors (Trip ≥ 70°C)</div>
+      <div class="row" id="ntcChips" style="margin-bottom:8px"></div>
+      <div class="between"><span class="lbl" id="ntcLbl">NTC [contactor]</span><span class="val" id="vNtc">32.0°C</span></div>
+      <input type="range" id="sNtc" min="25" max="95" value="32" oninput="onNtcSlide()" />
+    </div>
+
+    <div class="card">
+      <div class="title">GPIO8–18: Physical Panel Switches (HIGH = Healthy)</div>
+      <div class="row" id="gpioWrap" style="margin-bottom:10px"></div>
+      <button class="green" style="width:100%;padding:9px" onclick="repairAll()">Repair All Faults & Reset Safety Lock</button>
+    </div>
+  </div>
+
+  <!-- ==================== TAB 2: 4G + GPS MODULE SIMULATOR ==================== -->
+  <div id="pane-modem" class="pane">
+    <div class="card">
+      <div class="between" style="margin-bottom:6px">
+        <div class="title" style="margin:0">Virtual 4G LTE Module (EC200U / UART1)</div>
+        <span id="modemConnPill" class="pill bad">UART1 OFF</span>
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <input id="modemWsUrl" type="text" value="ws://127.0.0.1:8083/ws" />
+        <button id="btnModemConn" class="primary" onclick="toggleModemWs()">Link ESP32</button>
+      </div>
+      <div class="row">
+        <button id="btnModemPower" class="green" style="flex:1;padding:8px" onclick="toggleModemPower()">4G MODEM: POWER ON</button>
+        <button id="btnNetDrop" style="flex:1;padding:8px" onclick="toggleTowerLoss()">Tower: 4G LTE OK</button>
+      </div>
+      <div class="lbl" style="margin-top:6px">
+        Power OFF ya Tower Down karte hi ESP32 ko signal jayega → ESP32 khud Offline Wi-Fi/BLE par switch kar lega.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="title">SIM Identity, IMEI & 4G Signal Strength</div>
+      <div class="grid2" style="margin-bottom:8px">
+        <div>
+          <div class="lbl" style="margin-bottom:3px">IMEI Number</div>
+          <input id="mImei" type="text" value="864291058842109" style="width:100%;min-width:0" />
+        </div>
+        <div>
+          <div class="lbl" style="margin-bottom:3px">SIM Operator</div>
+          <select id="mOp" style="width:100%">
+            <option value="Jio 4G">Jio 4G</option>
+            <option value="Airtel 4G">Airtel 4G</option>
+            <option value="Vi 4G">Vi 4G</option>
+            <option value="BSNL 4G">BSNL 4G</option>
+          </select>
+        </div>
+      </div>
+      <div class="between"><span class="lbl">Signal Strength (CSQ / RSSI)</span><span class="val" id="vCsq">24 (-65 dBm)</span></div>
+      <input type="range" id="sCsq" min="0" max="31" value="24" oninput="syncModemSliders()" />
+    </div>
+
+    <div class="card">
+      <div class="between" style="margin-bottom:6px">
+        <div class="title" style="margin:0">Built-in GNSS / GPS Receiver</div>
+        <label style="font-size:11px;display:flex;align-items:center;gap:4px">
+          <input type="checkbox" id="mGpsFix" checked /> GPS Lock Fix
+        </label>
+      </div>
+      <div class="grid3">
+        <div>
+          <div class="lbl">Latitude</div>
+          <input id="mLat" type="number" step="0.0001" value="24.9412" style="width:100%" />
+        </div>
+        <div>
+          <div class="lbl">Longitude</div>
+          <input id="mLon" type="number" step="0.0001" value="71.7510" style="width:100%" />
+        </div>
+        <div>
+          <div class="lbl">Satellites</div>
+          <input id="mSats" type="number" min="0" max="16" value="9" style="width:100%" />
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="between" style="margin-bottom:6px">
+        <div class="title" style="margin:0">Internet Cloud / Backend Bridge (MQTT-WS or HTTP)</div>
+        <span id="cloudPill" class="pill warn">IDLE</span>
+      </div>
+      <div class="row" style="margin-bottom:6px">
+        <select id="cloudProto">
+          <option value="http">HTTP POST (Backend API)</option>
+          <option value="ws">WebSocket (ws:// or wss://)</option>
+        </select>
+        <input id="cloudUrl" type="text" placeholder="https://your-backend/api/telemetry" />
+      </div>
+      <div class="row">
+        <button id="btnCloudConn" class="primary" onclick="toggleCloudBridge()">Enable Cloud Forward</button>
+        <button onclick="sendTestModemFrame()">Send Status Now</button>
+        <button onclick="clearModemLog()">Clear Log</button>
+      </div>
+      <div class="lbl" style="margin-top:6px">
+        ESP32 se aane wala filtered + 4G packet yahan se internet ke through seedha backend ko forward hoga.
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="between" style="margin-bottom:6px">
+        <div class="title" style="margin:0">4G Modem UART1 / MQTT Packet Log</div>
+        <span id="txCount" class="val">FWD: 0</span>
+      </div>
+      <div id="modemLog" class="logbox"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const ADC_MAX = 4095, ADC_MID = 2048, SAMPLES = 40;
+const ZMPT_SCALE = 230.0 / (1320.0 / Math.SQRT2);
+const SQRT3 = Math.sqrt(3);
+
+const NTC_IDS = [
+  ['contactor','CONT'], ['motherboard','MB'], ['mi_r','MI-R'], ['mi_y','MI-Y'], ['mi_b','MI-B'],
+  ['iso_r','ISO-R'], ['iso_y','ISO-Y'], ['iso_b','ISO-B'], ['mo_1','MO-1'], ['mo_2','MO-2'], ['mo_3','MO-3']
+];
+const GPIO_PINS = [
+  [8,'S1'], [9,'S2'], [10,'S3'], [11,'S4'], [12,'Mesh'],
+  [13,'Cable'], [14,'Isolator'], [15,'Fuse-R'], [16,'Fuse-Y'], [17,'Fuse-B'], [18,'E-Stop']
+];
+
+const state = {
+  // Sensor wire
+  sensorWs: null, relayOn: false,
+  peakR: 1365, peakY: 1358, peakB: 1372, reverse: false, noise: 12, phase: 0,
+  physMode: 'NORMAL', ctAdc: 0, psiAdc: 0, battV: 3.32,
+  selectedNtc: 'contactor', ntcTemp: {}, gpio: {},
+  // 4G modem
+  modemWs: null, modemPower: true, towerOk: true, csq: 24,
+  cloudEnabled: false, cloudWs: null, fwdCount: 0
+};
+NTC_IDS.forEach(([id]) => state.ntcTemp[id] = id === 'motherboard' ? 34 : 32);
+GPIO_PINS.forEach(([pin]) => state.gpio[pin] = 1);
+
+function switchTab(name) {
+  document.getElementById('pane-sensors').classList.toggle('active', name === 'sensors');
+  document.getElementById('pane-modem').classList.toggle('active', name === 'modem');
+  document.getElementById('tabBtnSensors').classList.toggle('active', name === 'sensors');
+  document.getElementById('tabBtnModem').classList.toggle('active', name === 'modem');
+}
+
+function tempCToAdc(c) {
+  const tK = c + 273.15;
+  const r = 10000 * Math.exp(3950 * ((1 / tK) - (1 / 298.15)));
+  return Math.max(0, Math.min(ADC_MAX, Math.round((r / (10000 + r)) * ADC_MAX)));
+}
+function battVToAdc(v) {
+  return Math.max(0, Math.min(ADC_MAX, Math.round(((v - 2.50) / 1.15) * ADC_MAX)));
+}
+function peakToLL(p) {
+  return ((p / Math.SQRT2) * ZMPT_SCALE * SQRT3).toFixed(0);
+}
+function csqToDbm(csq) {
+  return csq <= 0 ? -113 : (-113 + csq * 2);
+}
+
+// ==================== SENSOR BENCH LOGIC ====================
+function buildNtcUi() {
+  const box = document.getElementById('ntcChips');
+  box.innerHTML = '';
+  NTC_IDS.forEach(([id, short]) => {
+    const b = document.createElement('button');
+    const t = state.ntcTemp[id];
+    b.textContent = `${short} ${t}°`;
+    if (state.selectedNtc === id) b.classList.add('active');
+    if (t >= 70) b.style.color = '#f43f5e';
+    b.onclick = () => {
+      state.selectedNtc = id;
+      document.getElementById('sNtc').value = state.ntcTemp[id];
+      document.getElementById('ntcLbl').textContent = `NTC [${id}]`;
+      document.getElementById('vNtc').textContent = `${state.ntcTemp[id].toFixed(1)}°C (ADC ${tempCToAdc(state.ntcTemp[id])})`;
+      buildNtcUi();
+    };
+    box.appendChild(b);
+  });
+}
+
+function buildGpioUi() {
+  const wrap = document.getElementById('gpioWrap');
+  wrap.innerHTML = '';
+  GPIO_PINS.forEach(([pin, name]) => {
+    const hi = state.gpio[pin] === 1;
+    const b = document.createElement('button');
+    b.className = `gpio-btn ${hi ? 'hi' : 'lo'}`;
+    b.textContent = `IO${pin} ${name}: ${hi ? 'HI' : 'LO'}`;
+    b.onclick = () => {
+      state.gpio[pin] = hi ? 0 : 1;
+      buildGpioUi();
+      sendPinFrame();
+    };
+    wrap.appendChild(b);
+  });
+}
+
+function setZmptPreset(p) {
+  state.reverse = (p === 'REVERSE');
+  if (p === 'NORMAL' || p === 'REVERSE') { state.peakR = 1365; state.peakY = 1358; state.peakB = 1372; }
+  if (p === 'SINGLE') { state.peakR = 1360; state.peakY = 0; state.peakB = 1365; }
+  if (p === 'CUT') { state.peakR = 0; state.peakY = 0; state.peakB = 0; }
+  if (p === 'OVERVOLT') { state.peakR = 1590; state.peakY = 1585; state.peakB = 1600; }
+  document.getElementById('sR').value = state.peakR;
+  document.getElementById('sY').value = state.peakY;
+  document.getElementById('sB').value = state.peakB;
+  syncSensorSliders();
+}
+
+function setPhys(mode, btn) {
+  state.physMode = mode;
+  document.querySelectorAll('#physPresets button').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+}
+
+function manualLoad() {
+  document.getElementById('autoPhys').checked = false;
+  state.ctAdc = +document.getElementById('sCt').value;
+  state.psiAdc = +document.getElementById('sPsi').value;
+  updateLoadLabels();
+}
+
+function updateLoadLabels() {
+  const amps = (state.ctAdc / ADC_MAX) * 20.0;
+  const psi = (state.psiAdc / ADC_MAX) * 150.0;
+  document.getElementById('vCt').textContent = `${state.ctAdc} (${amps.toFixed(2)}A)`;
+  document.getElementById('vPsi').textContent = `${state.psiAdc} (${psi.toFixed(1)} PSI)`;
+}
+
+function onNtcSlide() {
+  const t = +document.getElementById('sNtc').value;
+  state.ntcTemp[state.selectedNtc] = t;
+  document.getElementById('vNtc').textContent = `${t.toFixed(1)}°C (ADC ${tempCToAdc(t)})`;
+  buildNtcUi();
+  sendPinFrame();
+}
+
+function syncSensorSliders() {
+  state.peakR = +document.getElementById('sR').value;
+  state.peakY = +document.getElementById('sY').value;
+  state.peakB = +document.getElementById('sB').value;
+  state.noise = +document.getElementById('sNoise').value;
+  state.battV = (+document.getElementById('sBat').value) / 100.0;
+  document.getElementById('vR').textContent = `${state.peakR} (~${peakToLL(state.peakR)}V LL)`;
+  document.getElementById('vY').textContent = `${state.peakY} (~${peakToLL(state.peakY)}V LL)`;
+  document.getElementById('vB').textContent = `${state.peakB} (~${peakToLL(state.peakB)}V LL)`;
+  document.getElementById('vNoise').textContent = `${((state.noise/180)*25).toFixed(0)}% / ${state.noise}c`;
+  document.getElementById('vBat').textContent = `${state.battV.toFixed(2)}V (ADC ${battVToAdc(state.battV)})`;
+}
+
+function genWaveforms() {
+  const r = [], y = [], b = [];
+  const h3 = (state.noise / 180) * 0.25;
+  const offY = state.reverse ? (2 * Math.PI / 3) : (-2 * Math.PI / 3);
+  const offB = state.reverse ? (-2 * Math.PI / 3) : (2 * Math.PI / 3);
+  const sample = (pk, th) => {
+    const w = Math.sin(th) + h3 * Math.sin(3 * th);
+    const n = (Math.random() * 2 - 1) * state.noise;
+    return Math.max(0, Math.min(ADC_MAX, Math.round(ADC_MID + pk * w + n)));
+  };
+  for (let i = 0; i < SAMPLES; i++) {
+    const base = (2 * Math.PI * i / SAMPLES) + state.phase;
+    r.push(sample(state.peakR, base));
+    y.push(sample(state.peakY, base + offY));
+    b.push(sample(state.peakB, base + offB));
+  }
+  state.phase = (state.phase + 0.35) % (2 * Math.PI);
+  return { r, y, b };
+}
+
+function drawScope(r, y, b) {
+  const c = document.getElementById('scope');
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#040609';
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.strokeStyle = '#233044';
+  ctx.beginPath(); ctx.moveTo(0, c.height / 2); ctx.lineTo(c.width, c.height / 2); ctx.stroke();
+  const draw = (arr, col) => {
+    ctx.strokeStyle = col; ctx.lineWidth = 1.6; ctx.beginPath();
+    arr.forEach((v, i) => {
+      const x = (i / (arr.length - 1)) * c.width;
+      const py = c.height - (v / ADC_MAX) * c.height;
+      i === 0 ? ctx.moveTo(x, py) : ctx.lineTo(x, py);
+    });
+    ctx.stroke();
+  };
+  draw(r, '#f43f5e'); draw(y, '#f59e0b'); draw(b, '#06b6d4');
+}
+
+function stepClosedLoopPhysics() {
+  if (!document.getElementById('autoPhys').checked) return;
+  let psi = (state.psiAdc / ADC_MAX) * 150.0;
+  if (state.relayOn) {
+    let amps = 8.4 + (Math.random() * 0.25);
+    if (state.physMode === 'OVERLOAD') amps = 12.4;
+    if (state.physMode === 'DRY_RUN') amps = 4.2;
+    state.ctAdc = Math.round((amps / 20.0) * ADC_MAX);
+    if (state.physMode === 'VALVE_CLOSED') psi = Math.min(140, psi + 6.0);
+    else if (state.physMode === 'PIPE_LEAK') psi = Math.min(8.5, psi + 1.0);
+    else psi = Math.min(48.0, psi + 3.0);
+  } else {
+    state.ctAdc = 0;
+    if (state.physMode === 'VALVE_CLOSED') psi = Math.max(psi, 112.0);
+    else psi = Math.max(0, psi - 2.0);
+  }
+  state.psiAdc = Math.round((psi / 150.0) * ADC_MAX);
+  document.getElementById('sCt').value = state.ctAdc;
+  document.getElementById('sPsi').value = state.psiAdc;
+  updateLoadLabels();
+}
+
+function sendPinFrame() {
+  const { r, y, b } = genWaveforms();
+  drawScope(r, y, b);
+  if (!state.sensorWs || state.sensorWs.readyState !== 1) return;
+  const ntcAdc = {};
+  NTC_IDS.forEach(([id]) => ntcAdc[id] = tempCToAdc(state.ntcTemp[id]));
+  state.sensorWs.send(JSON.stringify({
+    cmd: 'PIN_FRAME',
+    zmpt_r: r, zmpt_y: y, zmpt_b: b,
+    adc: { 4: state.ctAdc, 5: state.psiAdc, 7: battVToAdc(state.battV) },
+    ntc_adc: ntcAdc,
+    gpio: state.gpio
+  }));
+}
+
+function repairAll() {
+  GPIO_PINS.forEach(([pin]) => state.gpio[pin] = 1);
+  NTC_IDS.forEach(([id]) => state.ntcTemp[id] = id === 'motherboard' ? 34 : 32);
+  document.getElementById('sNtc').value = state.ntcTemp[state.selectedNtc];
+  buildGpioUi(); buildNtcUi();
+  if (state.sensorWs && state.sensorWs.readyState === 1) {
+    state.sensorWs.send(JSON.stringify({ cmd: 'REPAIR_ALL' }));
+  }
+}
+
+function toggleSensorWs() {
+  if (state.sensorWs && state.sensorWs.readyState <= 1) {
+    state.sensorWs.close();
+    return;
+  }
+  const url = document.getElementById('sensorWsUrl').value.trim();
+  const ws = new WebSocket(url);
+  state.sensorWs = ws;
+  setSensorPill('CONNECTING...', 'warn', 'WIRE: ...');
+  ws.onopen = () => {
+    setSensorPill('WIRED LIVE', 'ok', 'WIRE: LIVE');
+    document.getElementById('btnSensorConn').textContent = 'Unplug';
+    sendPinFrame();
+  };
+  ws.onmessage = (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      if (d.type === 'ESP32_PIN_STATE') {
+        state.relayOn = !!d.is_motor_running;
+        document.getElementById('chipInfo').textContent = `${d.module} | S/N: ${d.serial} | MAC: ${d.mac}`;
+        document.getElementById('outRelay').textContent = state.relayOn ? 'HIGH (ON)' : 'LOW (OFF)';
+        document.getElementById('outRelay').style.color = state.relayOn ? '#10b981' : '#8a9bb0';
+        document.getElementById('outLock').textContent = d.safety_lock ? 'LOCKED!' : 'CLEAR';
+        document.getElementById('outLock').style.color = d.safety_lock ? '#f43f5e' : '#10b981';
+        document.getElementById('outSeq').textContent = d.seq_factor;
+        document.getElementById('outVolts').textContent = `${Math.round(d.vr_ll)}/${Math.round(d.vy_ll)}/${Math.round(d.vb_ll)}V`;
+        document.getElementById('outLoad').textContent = `${Number(d.amps).toFixed(1)}A / ${Number(d.pressure_psi).toFixed(0)} PSI`;
+        document.getElementById('outTemp').textContent = `${Number(d.max_temp_c).toFixed(1)}°C`;
+      }
+    } catch (_) {}
+  };
+  ws.onclose = () => {
+    state.relayOn = false;
+    setSensorPill('DISCONNECTED', 'bad', 'WIRE: OFF');
+    document.getElementById('btnSensorConn').textContent = 'Connect';
+  };
+}
+
+function setSensorPill(text, cls, topText) {
+  const p = document.getElementById('sensorConnPill');
+  p.textContent = text; p.className = `pill ${cls}`;
+  const tp = document.getElementById('topWirePill');
+  tp.textContent = topText; tp.className = `pill ${cls}`;
+}
+
+// ==================== 4G + GPS MODEM SIMULATOR LOGIC ====================
+function logModem(msg, color = '#8a9bb0') {
+  const box = document.getElementById('modemLog');
+  const t = new Date().toTimeString().slice(0, 8);
+  const div = document.createElement('div');
+  div.className = 'logline';
+  div.style.color = color;
+  div.textContent = `[${t}] ${msg}`;
+  box.prepend(div);
+  while (box.children.length > 80) box.removeChild(box.lastChild);
+}
+function clearModemLog() { document.getElementById('modemLog').innerHTML = ''; }
+
+function syncModemSliders() {
+  state.csq = +document.getElementById('sCsq').value;
+  document.getElementById('vCsq').textContent = `${state.csq} (${csqToDbm(state.csq)} dBm)`;
+}
+
+function isModemOnline() {
+  return state.modemPower && state.towerOk && state.csq > 2;
+}
+
+function updateTop4gBadge() {
+  const tp = document.getElementById('top4gPill');
+  const linked = state.modemWs && state.modemWs.readyState === 1;
+  if (!linked) { tp.textContent = '4G: UNLINKED'; tp.className = 'pill bad'; return; }
+  if (isModemOnline()) { tp.textContent = '4G: ONLINE'; tp.className = 'pill ok'; }
+  else { tp.textContent = '4G: OFFLINE'; tp.className = 'pill warn'; }
+}
+
+function toggleModemPower() {
+  state.modemPower = !state.modemPower;
+  const b = document.getElementById('btnModemPower');
+  b.textContent = state.modemPower ? '4G MODEM: POWER ON' : '4G MODEM: POWER OFF';
+  b.className = state.modemPower ? 'green' : 'red';
+  logModem(state.modemPower ? 'AT+CFUN=1 -> Modem Power ON' : 'AT+QPOWD -> Modem Power OFF (ESP32 Failover!)', state.modemPower ? '#10b981' : '#f43f5e');
+  sendModemStatus();
+  updateTop4gBadge();
+}
+
+function toggleTowerLoss() {
+  state.towerOk = !state.towerOk;
+  const b = document.getElementById('btnNetDrop');
+  b.textContent = state.towerOk ? 'Tower: 4G LTE OK' : 'Tower: NO SIGNAL';
+  b.className = state.towerOk ? '' : 'red';
+  logModem(state.towerOk ? 'LTE Registered (+CEREG: 1)' : 'LTE Lost (+CEREG: 0, No Network)', state.towerOk ? '#06b6d4' : '#f59e0b');
+  sendModemStatus();
+  updateTop4gBadge();
+}
+
+function sendModemStatus() {
+  if (!state.modemWs || state.modemWs.readyState !== 1) return;
+  const online = isModemOnline();
+  const payload = {
+    cmd: 'MODEM_STATUS',
+    module: 'EC200U-CN-SIM',
+    imei: document.getElementById('mImei').value.trim(),
+    operator: document.getElementById('mOp').value,
+    power_on: state.modemPower,
+    online: online,
+    csq: online ? state.csq : 0,
+    rssi_dbm: online ? csqToDbm(state.csq) : -113,
+    gps_fix: state.modemPower && document.getElementById('mGpsFix').checked,
+    lat: parseFloat(document.getElementById('mLat').value) || 0,
+    lon: parseFloat(document.getElementById('mLon').value) || 0,
+    sats: state.modemPower ? (parseInt(document.getElementById('mSats').value, 10) || 0) : 0
+  };
+  state.modemWs.send(JSON.stringify(payload));
+}
+
+function sendTestModemFrame() {
+  sendModemStatus();
+  logModem('TX -> ESP32 UART1: MODEM_STATUS pushed', '#06b6d4');
+}
+
+function toggleModemWs() {
+  if (state.modemWs && state.modemWs.readyState <= 1) {
+    state.modemWs.close();
+    return;
+  }
+  const url = document.getElementById('modemWsUrl').value.trim();
+  const ws = new WebSocket(url);
+  state.modemWs = ws;
+  const pill = document.getElementById('modemConnPill');
+  pill.textContent = 'LINKING...'; pill.className = 'pill warn';
+
+  ws.onopen = () => {
+    pill.textContent = 'UART1 LINKED'; pill.className = 'pill ok';
+    document.getElementById('btnModemConn').textContent = 'Unlink';
+    logModem(`Connected to ESP32 UART1 (${url})`, '#10b981');
+    sendModemStatus();
+    updateTop4gBadge();
+  };
+  ws.onmessage = (ev) => {
+    // ESP32 sends filtered sensor + 4G packet here for MQTT/Cloud broadcast
+    try {
+      const pkt = JSON.parse(ev.data);
+      if (isModemOnline()) {
+        forwardToCloudBackend(pkt);
+      } else {
+        logModem('DROPPED ESP32 TX (4G Modem Offline)', '#f43f5e');
+      }
+    } catch (_) {}
+  };
+  ws.onclose = () => {
+    pill.textContent = 'UART1 OFF'; pill.className = 'pill bad';
+    document.getElementById('btnModemConn').textContent = 'Link ESP32';
+    logModem('UART1 Tunnel disconnected', '#f59e0b');
+    updateTop4gBadge();
+  };
+}
+
+function toggleCloudBridge() {
+  state.cloudEnabled = !state.cloudEnabled;
+  const btn = document.getElementById('btnCloudConn');
+  const pill = document.getElementById('cloudPill');
+  if (!state.cloudEnabled) {
+    if (state.cloudWs) { state.cloudWs.close(); state.cloudWs = null; }
+    btn.textContent = 'Enable Cloud Forward';
+    pill.textContent = 'IDLE'; pill.className = 'pill warn';
+    return;
+  }
+  const proto = document.getElementById('cloudProto').value;
+  const url = document.getElementById('cloudUrl').value.trim();
+  if (!url) {
+    state.cloudEnabled = false;
+    logModem('Enter Backend URL first!', '#f43f5e');
+    return;
+  }
+  btn.textContent = 'Disable Cloud Forward';
+  if (proto === 'ws') {
+    const cws = new WebSocket(url);
+    state.cloudWs = cws;
+    pill.textContent = 'WS CONNECTING'; pill.className = 'pill warn';
+    cws.onopen = () => { pill.textContent = 'CLOUD WS LIVE'; pill.className = 'pill ok'; logModem('Cloud WS connected', '#10b981'); };
+    cws.onmessage = (e) => {
+      // Forward backend remote command straight back to ESP32 over UART1
+      if (state.modemWs && state.modemWs.readyState === 1 && isModemOnline()) {
+        state.modemWs.send(e.data);
+        logModem(`CLOUD -> ESP32 CMD: ${String(e.data).slice(0, 80)}`, '#a78bfa');
+      }
+    };
+    cws.onclose = () => { pill.textContent = 'CLOUD WS CLOSED'; pill.className = 'pill bad'; };
+  } else {
+    pill.textContent = 'HTTP POST ARMED'; pill.className = 'pill ok';
+    logModem(`HTTP POST forwarder armed -> ${url}`, '#10b981');
+  }
+}
+
+async function forwardToCloudBackend(pkt) {
+  state.fwdCount++;
+  document.getElementById('txCount').textContent = `FWD: ${state.fwdCount}`;
+  if (!state.cloudEnabled) {
+    logModem(`ESP32 MQTT_PUB (local preview): V=${pkt.vr || 0}V A=${pkt.amps || 0}A PSI=${pkt.pressure_psi || 0}`, '#06b6d4');
+    return;
+  }
+  const proto = document.getElementById('cloudProto').value;
+  const url = document.getElementById('cloudUrl').value.trim();
+  if (proto === 'ws') {
+    if (state.cloudWs && state.cloudWs.readyState === 1) {
+      state.cloudWs.send(JSON.stringify(pkt));
+      logModem(`MQTT/WS PUB -> Cloud (#${state.fwdCount})`, '#10b981');
+    }
+  } else {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pkt)
+      });
+      logModem(`HTTP POST -> ${res.status} (#${state.fwdCount})`, res.ok ? '#10b981' : '#f59e0b');
+    } catch (err) {
+      logModem(`HTTP POST err: ${err.message}`, '#f43f5e');
+    }
+  }
+}
+
+buildNtcUi(); buildGpioUi(); syncSensorSliders(); syncModemSliders(); updateLoadLabels();
+setInterval(() => { stepClosedLoopPhysics(); sendPinFrame(); }, 300);
+setInterval(() => { sendModemStatus(); }, 1000);
+</script>
+</body>
+</html>
