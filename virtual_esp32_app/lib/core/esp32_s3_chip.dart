@@ -837,8 +837,10 @@ class Esp32S3Chip extends ChangeNotifier {
     _emitNow();
   }
 
+  int _txSeq = 0;
+
   void handleControlCommand(Map<String, dynamic> msg, {String origin = 'NEXMOTOR_LOCAL'}) {
-    final String? seqRaw = msg['seq_id']?.toString();
+    final String? seqRaw = (msg['seq'] ?? msg['seq_id'])?.toString();
     if (seqRaw != null && seqRaw.isNotEmpty) {
       if (executedSeqIds.contains(seqRaw)) {
         addLog(LogCategory.radio, 'warn', 'Replay ignored: seq_id=$seqRaw');
@@ -851,7 +853,7 @@ class Esp32S3Chip extends ChangeNotifier {
     final String action = (msg['action'] ?? msg['cmd'] ?? '').toString().toUpperCase();
     addLog(LogCategory.radio, 'info', 'RX CMD ($origin): $action');
 
-    if (action == 'EMERGENCY_STOP' || action == 'E_STOP') {
+    if (action == 'EMERGENCY_STOP' || action == 'E_STOP' || action == 'EMERGENCY_ON') {
       triggerEmergencyStop(source: origin);
       return;
     }
@@ -869,8 +871,10 @@ class Esp32S3Chip extends ChangeNotifier {
       } else {
         stopMotor(reason: origin);
       }
-    } else if (action == 'SET_AUTO_MODE') {
-      final bool next = msg['enabled'] == true || msg['auto'] == true;
+    } else if (action == 'SET_AUTO_MODE' || action == 'AUTO_MODE_TOGGLE' || action == 'AUTO_ON' || action == 'AUTO_OFF') {
+      final bool next = action == 'AUTO_ON'
+          ? true
+          : (action == 'AUTO_OFF' ? false : (msg['enabled'] == true || msg['auto'] == true));
       if (next && autoLockedBySchedule) {
         addLog(LogCategory.schedule, 'warn', 'Auto Rocker locked while Schedule/Daily Window is active');
       } else if (next != autoMode) {
@@ -922,7 +926,7 @@ class Esp32S3Chip extends ChangeNotifier {
       final int targetSec = (msg['epoch_sec'] as num).toInt();
       _clockOffsetSec = targetSec - (DateTime.now().millisecondsSinceEpoch ~/ 1000);
       addLog(LogCategory.schedule, 'ok', 'RTC clock synced (offset=${_clockOffsetSec}s)');
-    } else if (action == 'SET_PRESSURE_CONFIG') {
+    } else if (action == 'SET_PRESSURE_CONFIG' || action == 'SET_PRESSURE_LIMITS') {
       bool changed = false;
       if (msg['enabled'] is bool && msg['enabled'] != pressureProtectionEnabled) {
         pressureProtectionEnabled = msg['enabled'] == true; changed = true;
@@ -963,6 +967,20 @@ class Esp32S3Chip extends ChangeNotifier {
         voltageFaultType = 'NORMAL'; voltageWarningText = '';
       }
       addLog(LogCategory.safety, 'ok', 'Semi-critical alarm ACKed');
+    } else if (action == 'GET_LOCATION') {
+      final Map<String, dynamic> gpsPkt = <String, dynamic>{
+        'id': 'NX8842',
+        'seq': ++_txSeq,
+        'g': <double>[
+          double.parse(modemLat.toStringAsFixed(5)),
+          double.parse(modemLon.toStringAsFixed(5)),
+        ],
+      };
+      _dispatchTelemetry(gpsPkt);
+      notifyListeners();
+      return;
+    } else if (action == 'REQUEST_LIVE_STATE') {
+      addLog(LogCategory.radio, 'info', 'Live Compact v3 snapshot requested');
     }
     _emitNow();
   }
@@ -1027,83 +1045,96 @@ class Esp32S3Chip extends ChangeNotifier {
   Map<String, dynamic> _buildTelemetryPacket({
     String? cmd, String? fault, String? body, String? incidentId,
   }) {
-    final double avgLL = (latestZmpt.vrLL + latestZmpt.vyLL + latestZmpt.vbLL) / 3.0;
-    final double kw = isMotorRunning ? (kSqrt3 * avgLL * currentAmps * 0.94) / 1000.0 : 0.0;
     final String effectiveVoltageFault =
         (voltageFaultType == 'OVERLOAD' || voltageFaultType == 'DRY_RUN')
-            ? voltageFaultType : latestZmpt.voltageFaultType;
-    final String effectiveWarning =
-        voltageWarningText.isNotEmpty ? voltageWarningText : latestZmpt.voltageWarningText;
+            ? voltageFaultType
+            : latestZmpt.voltageFaultType;
+
+    // Priority Fault Code (0-17) — Exact mirror of NexMotor App & Backend
+    int faultCode = 0;
+    if (emergencyActive) {
+      faultCode = 14;
+    } else if (overheatTripped) {
+      faultCode = 13;
+    } else if (!cableIntact) {
+      faultCode = 12;
+    } else if (motherboardTampered || lidScrewTampered || meshTampered) {
+      faultCode = 11;
+    } else if (!fuseR) {
+      faultCode = 2;
+    } else if (!fuseY) {
+      faultCode = 3;
+    } else if (!fuseB) {
+      faultCode = 4;
+    } else if (latestZmpt.reverseSequence) {
+      faultCode = 6;
+    } else if (effectiveVoltageFault == 'OVERLOAD') {
+      faultCode = 7;
+    } else if (effectiveVoltageFault == 'DRY_RUN') {
+      faultCode = 8;
+    } else if (pressureTripType == 'HIGH_PRESSURE') {
+      faultCode = 9;
+    } else if (pressureTripType == 'LOW_PRESSURE') {
+      faultCode = 10;
+    } else if (effectiveVoltageFault == 'GRID_OUTAGE') {
+      faultCode = 1;
+    } else if (effectiveVoltageFault == 'PHASE_FAIL') {
+      faultCode = 5;
+    } else if (effectiveVoltageFault == 'UNDER_VOLT') {
+      faultCode = 15;
+    } else if (effectiveVoltageFault == 'OVER_VOLT') {
+      faultCode = 16;
+    } else if (effectiveVoltageFault == 'UNBALANCE') {
+      faultCode = 17;
+    }
+
+    // 12-bit Bitmask 'm' — Exact mirror of CompactProtocolV3
+    int mask = 0;
+    if (isMotorRunning) mask |= (1 << 0);
+    if (autoMode) mask |= (1 << 1);
+    if (latestZmpt.isGridHealthy) mask |= (1 << 2);
+    if (safetyLock || faultCode != 0 || !isolator) mask |= (1 << 3);
+    if (emergencyActive) mask |= (1 << 4);
+    if (motherboardTampered || lidScrewTampered || meshTampered) mask |= (1 << 5);
+    if (!cableIntact) mask |= (1 << 6);
+    if (motorScheduleActive || dailyWindowEnabled) mask |= (1 << 7);
+    if (!isolator) mask |= (1 << 8);
+    if (latestZmpt.reverseSequence) mask |= (1 << 9);
+    if (overheatTripped) mask |= (1 << 10);
+
+    final int activeRssi =
+        commLinkMode == CommLinkMode.online4g ? modemRssiDbm : wifiRssi;
 
     final Map<String, dynamic> packet = <String, dynamic>{
-      'hardware_id': hardwareId,
-      'serial_number': serialNumber,
-      'mac_address': efuseMac,
-      'firmware_version': firmwareVersion,
-      'comm_mode': commLinkMode == CommLinkMode.online4g ? 'ONLINE_4G' : 'OFFLINE_LOCAL',
-      'is_motor_running': isMotorRunning,
-      'run_source': runSource.name,
-      'is_auto_mode': autoMode,
-      'auto_locked_by_schedule': autoLockedBySchedule,
-      'is_grid_healthy': latestZmpt.isGridHealthy,
-      'is_phase_healthy': latestZmpt.isPhaseHealthy,
-      'reverse_sequence': latestZmpt.reverseSequence,
-      'recovery_countdown': stabilityCountdown,
-      'emergency_active': emergencyActive,
-      'emergency_timer': emergencyTimer,
-      'safety_lock': safetyLock,
-      'vr': latestZmpt.vrLL, 'vy': latestZmpt.vyLL, 'vb': latestZmpt.vbLL,
-      'amps': currentAmps,
-      'freq': latestZmpt.isGridHealthy ? 50.0 : 0.0,
-      'pf': isMotorRunning ? 0.94 : 0.0,
-      'kw': double.parse(kw.toStringAsFixed(2)),
-      'kwh': double.parse(totalKwh.toStringAsFixed(3)),
-      'total_run_seconds': totalRunSeconds,
-      'wifi_rssi': wifiRssi,
-      'pressure_psi': pressurePsi,
-      'pressure_trip_type': pressureTripType,
-      'min_psi': minPsi, 'max_psi': maxPsi,
-      'bypass_minutes': bypassMinutes,
-      'bypass_remaining_sec': bypassRemainingSec,
-      'pressure_protection_enabled': pressureProtectionEnabled,
-      'isolator': isolator,
-      'fuse_r': fuseR, 'fuse_y': fuseY, 'fuse_b': fuseB,
-      'screw_1': screw1, 'screw_2': screw2, 'screw_3': screw3, 'screw_4': screw4,
-      'lid_screw_tampered': lidScrewTampered,
-      'mesh_tampered': meshTampered,
-      'motherboard_tampered': motherboardTampered,
-      'cable_intact': cableIntact,
-      'max_panel_temp': maxPanelTemp,
-      'thermal_rise_rate_c_min': maxThermalRiseRateCPerMin,
-      'overheat_tripped': overheatTripped,
-      'overheat_component': overheatComponent,
-      'voltage_fault_type': effectiveVoltageFault,
-      'voltage_warning_text': effectiveWarning,
-      'voltage_unbalance_pct': latestZmpt.unbalancePct,
-      'info_notification': lastInfoNotification,
-      'motor_schedule_active': motorScheduleActive,
-      'motor_schedule_remaining_sec': motorScheduleRemainingSec,
-      'daily_window_enabled': dailyWindowEnabled,
-      'daily_extend_enabled': dailyExtendEnabled,
-      'daily_run_sec_today': dailyRunSecToday,
-      'modem_imei': modemImei,
-      'modem_operator': modemOperator,
-      'modem_csq': modemCsq,
-      'modem_rssi_dbm': modemRssiDbm,
-      'gps_fix': modemGpsFix,
-      'gps_lat': modemLat, 'gps_lon': modemLon, 'gps_sats': modemSats,
-      'critical_incident_id': criticalIncidentId,
-      'critical_alarm_acked': criticalAlarmAcked,
-      'semi_incident_id': semiIncidentId,
-      'semi_critical_alarm_acked': semiAlarmAcked,
+      'id': 'NX8842',
+      'seq': ++_txSeq,
+      'm': mask,
+      'v': <int>[
+        latestZmpt.vrLL.round(),
+        latestZmpt.vyLL.round(),
+        latestZmpt.vbLL.round(),
+      ],
+      'a': double.parse(currentAmps.toStringAsFixed(1)),
+      'p': double.parse(pressurePsi.toStringAsFixed(1)),
+      't': <double>[
+        double.parse(maxPanelTemp.toStringAsFixed(1)),
+        double.parse(maxThermalRiseRateCPerMin.toStringAsFixed(1)),
+      ],
+      'f': faultCode,
+      'c': stabilityCountdown,
+      'r': activeRssi,
     };
-    for (final NtcChannelDef ch in kNtcChannels) {
-      packet[ch.payloadKey] = tempCForChannel(ch.id);
+
+    if (modemGpsFix && (modemLat != 0.0 || modemLon != 0.0)) {
+      packet['g'] = <double>[
+        double.parse(modemLat.toStringAsFixed(5)),
+        double.parse(modemLon.toStringAsFixed(5)),
+      ];
     }
     if (cmd != null) packet['cmd'] = cmd;
-    if (fault != null) packet['fault'] = fault;
-    if (body != null) packet['body'] = body;
-    if (incidentId != null) packet['incident_id'] = incidentId;
+    if (incidentId != null && incidentId.isNotEmpty) {
+      packet['incident_id'] = incidentId;
+    }
     return packet;
   }
 

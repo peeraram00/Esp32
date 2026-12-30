@@ -1,0 +1,137 @@
+=== LIB FILES ===
+lib/comms/cipher_hook.dart
+lib/comms/modem_tunnel_server.dart
+lib/comms/pin_tunnel_server.dart
+lib/comms/radio_ws_server.dart
+lib/core/esp32_s3_chip.dart
+lib/core/signal_dsp.dart
+lib/hardware/esp32_s3_n16r8_pins.dart
+lib/main.dart
+lib/screens/board_pins_screen.dart
+lib/screens/memory_ota_screen.dart
+lib/screens/radio_tunnel_screen.dart
+lib/screens/serial_uart_screen.dart
+lib/theme/chip_theme.dart
+=== CHIP FILE LINES ===
+1277 /workspaces/Esp32/virtual_esp32_app/lib/core/esp32_s3_chip.dart
+=== TELEMETRY & COMMAND LINES ===
+11:enum RadioTargetMode { bleA001, loraA002 }
+26:  const NtcChannelDef(this.id, this.shortLabel, this.payloadKey);
+27:  final String id, shortLabel, payloadKey;
+61:  // ==================== USER-CONFIGURABLE NVS SETTINGS ====================
+62:  double minPsi = 15.0;
+63:  double maxPsi = 100.0;
+65:  bool pressureProtectionEnabled = true;
+69:  // ==================== ADMIN-CONFIGURABLE NVS SETTINGS ====================
+71:  double adminOverloadAmps = 10.0;
+72:  double adminDryRunAmps = 7.0;
+73:  double adminUnderVoltLL = 340.0;
+74:  double adminOverVoltLL = 460.0;
+75:  double adminUnbalanceWarnPct = 6.0;
+76:  double adminThermalWarnC = 50.0;
+77:  double adminThermalSemiC = 60.0;
+78:  double adminThermalCriticalC = 70.0;
+79:  double adminThermalCriticalRate = 5.0; // degC/min >= 55C
+85:  double totalKwh = 0.0;
+99:  bool dailyWindowEnabled = false;
+102:  bool dailyExtendEnabled = false;
+125:  final Map<String, List<double>> _ntcHistory = <String, List<double>>{};
+126:  double maxThermalRiseRateCPerMin = 0.0;
+137:  int stabilityCountdown = 25; // Mandatory 25s grid/isolator/fuse stability check
+152:  // ==================== 4G MODEM (PORT 8083) & AUTO-FAILOVER ====================
+161:  int modemRssiDbm = -113;
+162:  bool modemGpsFix = false;
+163:  double modemLat = 0.0;
+164:  double modemLon = 0.0;
+167:  int modemMqttTxCount = 0;
+169:  // Radio (Port 8081) & Virtual Wire (Port 8082)
+170:  RadioTargetMode radioMode = RadioTargetMode.bleA001;
+177:  int wifiRssi = -54;
+179:  // OTA simulation
+187:  late ZmptDspResult latestZmpt;
+188:  Map<String, dynamic> latestTelemetry = <String, dynamic>{};
+196:  void Function(Map<String, dynamic> payload)? onRadioBroadcast;
+198:  void Function(Map<String, dynamic> mqttPacket)? onModemMqttPublish;
+202:      final double baseT = ch.id == 'motherboard' ? 34.0 : 32.0;
+204:      _ntcHistory[ch.id] = <double>[baseT];
+206:    latestZmpt = _runZmptDsp();
+207:    latestTelemetry = _buildTelemetryPacket();
+224:    latestTelemetry = _buildTelemetryPacket();
+248:  bool get cableIntact => gpioInputRegisters[13] ?? true;
+249:  bool get isolator => gpioInputRegisters[14] ?? true;
+260:      latestZmpt.isGridHealthy &&
+261:      latestZmpt.isPhaseHealthy &&
+262:      !latestZmpt.reverseSequence &&
+263:      isolator &&
+266:  bool get autoLockedBySchedule => motorScheduleActive || dailyWindowEnabled;
+267:  double get batteryVoltage => battAdcToVoltage(adcRegisters[7] ?? battVoltageToAdc(3.32));
+269:  double get currentAmps => double.parse(ctAdcToAmps(adcRegisters[4] ?? 0).toStringAsFixed(2));
+270:  double get pressurePsi => double.parse(pressureAdcToPsi(adcRegisters[5] ?? 0).toStringAsFixed(1));
+272:  double tempCForChannel(String id) {
+274:    return double.parse(ntcAdcToTempC(adc).toStringAsFixed(1));
+279:    double maxVal = -100.0;
+281:      final double t = tempCForChannel(ch.id);
+287:  double get maxPanelTemp => tempCForChannel(maxTempComponentId);
+296:  Map<String, double> get sramBreakdownKb {
+297:    final double commsKb = 34.0 + (radioClientCount * 6.0) + (wireClientCount * 4.5) + (modemClientCount * 5.0);
+298:    final double coreStackKb = 104.2 + (otaRunning ? 28.0 : 0.0);
+299:    final double used = 18.2 + commsKb + coreStackKb;
+300:    return <String, double>{
+302:      'comms': double.parse(commsKb.toStringAsFixed(1)),
+303:      'stack': double.parse(coreStackKb.toStringAsFixed(1)),
+304:      'free': double.parse((512.0 - used).clamp(0.0, 512.0).toStringAsFixed(1)),
+312:        'pressure_protection_enabled': pressureProtectionEnabled,
+321:        'total_kwh': double.parse(totalKwh.toStringAsFixed(3)),
+328:  // ==================== PORT 8082: RAW SENSOR WIRE INGEST ====================
+346:      latestZmpt = _runZmptDsp();
+389:    latestTelemetry = _buildTelemetryPacket();
+394:  // ==================== PORT 8083: 4G MODEM UART1 INGEST ====================
+404:      modemRssiDbm = _tryInt(msg['rssi_dbm']) ?? modemRssiDbm;
+405:      modemGpsFix = msg['gps_fix'] == true;
+406:      modemLat = _asDouble(msg['lat'], modemLat);
+407:      modemLon = _asDouble(msg['lon'], modemLon);
+413:    // Remote command forwarded from Cloud Backend via 4G Modem
+414:    handleControlCommand(msg, origin: 'CLOUD_4G');
+426:          : 'FAILOVER -> OFFLINE_LOCAL (Wi-Fi Port 8081 / BLE Direct)';
+448:        'vr_ll': latestZmpt.vrLL,
+449:        'vy_ll': latestZmpt.vyLL,
+450:        'vb_ll': latestZmpt.vbLL,
+451:        'seq_factor': latestZmpt.sequenceFactor,
+473:      } else if (!cableIntact) {
+474:        _tripCritical('SUBMERSIBLE CABLE CUT', 'GPIO13 motor cable loop broken!');
+479:    final double hottestC = tempCForChannel(hottestId);
+492:    double highestRate = 0.0;
+495:      final double cur = tempCForChannel(ch.id);
+496:      final List<double> hist = _ntcHistory.putIfAbsent(ch.id, () => <double>[cur]);
+500:        final double delta = cur - hist.first;
+501:        final double dtMin = (hist.length - 1) / 60.0;
+502:        final double rate = dtMin > 0 ? (delta / dtMin) : 0.0;
+509:    maxThermalRiseRateCPerMin = double.parse(highestRate.toStringAsFixed(1));
+510:    final double hottestC = tempCForChannel(fastestId);
+585:    // 25-Second Mandatory Grid/Isolator/Fuse Stability Check
+594:        if (!isolator) {
+595:          reason = 'ISOLATOR_TRIP';
+596:        } else if (!fuseR && !fuseY && !fuseB && latestZmpt.vrLn < 30 && latestZmpt.vyLn < 30 && latestZmpt.vbLn < 30) {
+598:        } else if (fuseR && latestZmpt.vrLn < 30) {
+600:        } else if (fuseY && latestZmpt.vyLn < 30) {
+602:        } else if (fuseB && latestZmpt.vbLn < 30) {
+606:        } else if (latestZmpt.reverseSequence) {
+609:          reason = latestZmpt.voltageFaultType;
+614:          latestZmpt.voltageWarningText.isNotEmpty ? latestZmpt.voltageWarningText : 'Supply interrupted ($reason)',
+637:      final double avgLL = (latestZmpt.vrLL + latestZmpt.vyLL + latestZmpt.vbLL) / 3.0;
+638:      final double kw = (kSqrt3 * avgLL * currentAmps * 0.94) / 1000.0;
+653:      } else if (pressureProtectionEnabled) {
+671:    latestTelemetry = _buildTelemetryPacket();
+673:    // Dual-Path Broadcast: ONLINE_4G -> Port 8083 MQTT; OFFLINE_LOCAL -> Port 8081 Direct Wi-Fi
+675:      modemMqttTxCount++;
+676:      onModemMqttPublish?.call(latestTelemetry);
+678:      onRadioBroadcast?.call(latestTelemetry);
+694:    if (dailyWindowEnabled) {
+701:      final bool inExtendedWindow = dailyExtendEnabled &&
+763:      addLog(LogCategory.zmpt, 'warn', 'START blocked (${source.name}): Grid/Isolator/Fuse fault');
+770:    if (pressureProtectionEnabled && pressurePsi > maxPsi) {
+781:    bypassRemainingSec = pressureProtectionEnabled ? (bypassMinutes * 60) : 0;
+805:    _commitNvs('estop_latch');
+806:    addLog(LogCategory.safety, 'error', 'E-STOP latched ($source, ${adminEstopCooldownSec}s NVS lock)');
+815:      final double t = ch.id == 'motherboard' ? 34.0 : 32.0;
+817:      _ntcHistory[ch.id] = <double>[t];
