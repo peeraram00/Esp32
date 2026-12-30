@@ -32,25 +32,25 @@ class BoardPinsScreen extends StatelessWidget {
               const SizedBox(height: 8),
               _kv('Serial Number', Esp32S3Chip.serialNumber),
               _kv('eFuse Base MAC', Esp32S3Chip.efuseMac),
-              _kv('Flash / PSRAM', '16 MB Quad Flash • 8 MB Octal OPI PSRAM'),
-              _kv('Virtual Wire RX', '${chip.wirePacketsRx} frames (Port 82)'),
+              _kv('Memory', '16MB Flash • 8MB OPI PSRAM'),
+              _kv('Comm Path', chip.commLinkMode == CommLinkMode.online4g ? 'ONLINE 4G (Port 8083)' : 'OFFLINE LOCAL (Port 8081)'),
+              _kv('Virtual Wire RX', '${chip.wirePacketsRx} frames (Port 8082)'),
             ],
           ),
         ),
         const SizedBox(height: 10),
         _ChipCard(
-          title: 'LIVE COMPUTED DSP OUTPUT (READ-ONLY CHIP STATE)',
+          title: 'LIVE COMPUTED DSP & SAFETY STATE',
           child: Wrap(
             spacing: 8,
             runSpacing: 8,
             children: <Widget>[
-              _StatPill('L-L Volts',
-                  '${chip.latestZmpt.vrLL.toStringAsFixed(0)}/${chip.latestZmpt.vyLL.toStringAsFixed(0)}/${chip.latestZmpt.vbLL.toStringAsFixed(0)}V'),
-              _StatPill('Seq Factor', '${chip.latestZmpt.sequenceFactor}'),
+              _StatPill('L-L Volts', '${chip.latestZmpt.vrLL.toStringAsFixed(0)}/${chip.latestZmpt.vyLL.toStringAsFixed(0)}/${chip.latestZmpt.vbLL.toStringAsFixed(0)}V'),
+              _StatPill('Stability', chip.stabilityCountdown > 0 ? '${chip.stabilityCountdown}s WAIT' : 'READY'),
               _StatPill('Current', '${chip.currentAmps.toStringAsFixed(2)} A'),
               _StatPill('Pressure', '${chip.pressurePsi.toStringAsFixed(1)} PSI'),
-              _StatPill('Max Temp', '${chip.maxPanelTemp.toStringAsFixed(1)}°C'),
-              _StatPill('Relay IO21', chip.isMotorRunning ? 'HIGH' : 'LOW'),
+              _StatPill('Max Temp', '${chip.maxPanelTemp.toStringAsFixed(1)}°C (+${chip.maxThermalRiseRateCPerMin}/m)'),
+              _StatPill('Relay IO21', chip.isMotorRunning ? 'HIGH (${chip.runSource.name})' : 'LOW'),
             ],
           ),
         ),
@@ -58,9 +58,7 @@ class BoardPinsScreen extends StatelessWidget {
         _ChipCard(
           title: 'ESP32-S3-N16R8 COMPLETE GPIO PIN MATRIX (GPIO0–48)',
           child: Column(
-            children: kEsp32S3N16R8Pins.map((Esp32PinSpec pin) {
-              return _PinRow(pin: pin, chip: chip);
-            }).toList(),
+            children: kEsp32S3N16R8Pins.map((Esp32PinSpec pin) => _PinRow(pin: pin, chip: chip)).toList(),
           ),
         ),
       ],
@@ -71,10 +69,17 @@ class BoardPinsScreen extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: <Widget>[
           Text(k, style: const TextStyle(fontSize: 11, color: ChipColors.textMuted)),
-          Text(v, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, fontFamily: 'monospace')),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              v,
+              textAlign: TextAlign.right,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, fontFamily: 'monospace'),
+            ),
+          ),
         ],
       ),
     );
@@ -93,8 +98,7 @@ class _PinRow extends StatelessWidget {
 
     switch (pin.category) {
       case PinCategory.adc1In:
-        final int raw = chip.adcRegisters[pin.gpio] ?? 0;
-        stateText = 'ADC $raw';
+        stateText = 'ADC ${chip.adcRegisters[pin.gpio] ?? 0}';
         badgeColor = ChipColors.cyan;
       case PinCategory.gpioIn:
         final bool hi = chip.gpioInputRegisters[pin.gpio] ?? true;
@@ -104,6 +108,9 @@ class _PinRow extends StatelessWidget {
         final bool hi = chip.gpioOutputRegisters[pin.gpio] ?? false;
         stateText = hi ? 'OUT HIGH' : 'OUT LOW';
         badgeColor = hi ? ChipColors.amber : ChipColors.slate;
+      case PinCategory.uartModem:
+        stateText = chip.modemOnline ? '4G LINK' : 'UART1';
+        badgeColor = chip.modemOnline ? ChipColors.emerald : ChipColors.amber;
       case PinCategory.flashLocked:
         stateText = 'LOCKED FLASH';
         badgeColor = ChipColors.violet;
@@ -126,11 +133,9 @@ class _PinRow extends StatelessWidget {
       child: Row(
         children: <Widget>[
           SizedBox(
-            width: 52,
-            child: Text(
-              'IO${pin.gpio.toString().padLeft(2, '0')}',
-              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, fontFamily: 'monospace'),
-            ),
+            width: 48,
+            child: Text('IO${pin.gpio.toString().padLeft(2, '0')}',
+                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, fontFamily: 'monospace')),
           ),
           Expanded(
             child: Column(
@@ -148,10 +153,8 @@ class _PinRow extends StatelessWidget {
               borderRadius: BorderRadius.circular(6),
               border: Border.all(color: badgeColor),
             ),
-            child: Text(
-              stateText,
-              style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: badgeColor, fontFamily: 'monospace'),
-            ),
+            child: Text(stateText,
+                style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: badgeColor, fontFamily: 'monospace')),
           ),
         ],
       ),
@@ -161,8 +164,7 @@ class _PinRow extends StatelessWidget {
 
 class _StatPill extends StatelessWidget {
   const _StatPill(this.label, this.val);
-  final String label;
-  final String val;
+  final String label, val;
 
   @override
   Widget build(BuildContext context) {
@@ -177,7 +179,7 @@ class _StatPill extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Text(label, style: const TextStyle(fontSize: 9.5, color: ChipColors.textMuted)),
-          Text(val, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
+          Text(val, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800)),
         ],
       ),
     );

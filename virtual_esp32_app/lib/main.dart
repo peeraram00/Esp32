@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import 'comms/modem_tunnel_server.dart';
 import 'comms/pin_tunnel_server.dart';
 import 'comms/radio_ws_server.dart';
 import 'core/esp32_s3_chip.dart';
@@ -13,9 +14,7 @@ import 'theme/chip_theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  SystemChrome.setPreferredOrientations(<DeviceOrientation>[
-    DeviceOrientation.portraitUp,
-  ]);
+  SystemChrome.setPreferredOrientations(<DeviceOrientation>[DeviceOrientation.portraitUp]);
   runApp(const PureEsp32N16R8App());
 }
 
@@ -31,6 +30,7 @@ class _PureEsp32N16R8AppState extends State<PureEsp32N16R8App> {
   late final Esp32S3Chip _chip;
   late final RadioWsServer _radioServer;
   late final PinTunnelServer _wireServer;
+  late final ModemTunnelServer _modemServer;
 
   @override
   void initState() {
@@ -38,9 +38,11 @@ class _PureEsp32N16R8AppState extends State<PureEsp32N16R8App> {
     _chip = Esp32S3Chip();
     _radioServer = RadioWsServer(chip: _chip);
     _wireServer = PinTunnelServer(chip: _chip);
+    _modemServer = ModemTunnelServer(chip: _chip);
     _chip.init().then((_) {
       if (widget.autoStartServers && mounted) {
         _wireServer.start();
+        _modemServer.start();
         _radioServer.start();
       }
     });
@@ -49,6 +51,7 @@ class _PureEsp32N16R8AppState extends State<PureEsp32N16R8App> {
   @override
   void dispose() {
     _wireServer.stop();
+    _modemServer.stop();
     _radioServer.stop();
     _chip.dispose();
     super.dispose();
@@ -60,6 +63,7 @@ class _PureEsp32N16R8AppState extends State<PureEsp32N16R8App> {
       providers: <Provider<Object>>[
         Provider<RadioWsServer>.value(value: _radioServer),
         Provider<PinTunnelServer>.value(value: _wireServer),
+        Provider<ModemTunnelServer>.value(value: _modemServer),
       ],
       child: ChangeNotifierProvider<Esp32S3Chip>.value(
         value: _chip,
@@ -106,9 +110,9 @@ class _ChipShellState extends State<_ChipShell> {
         onDestinationSelected: (int i) => setState(() => _tab = i),
         destinations: const <NavigationDestination>[
           NavigationDestination(icon: Icon(Icons.developer_board), label: 'N16R8 Pins'),
-          NavigationDestination(icon: Icon(Icons.settings_input_hdmi), label: 'Tunnel/WiFi'),
+          NavigationDestination(icon: Icon(Icons.settings_input_hdmi), label: 'Tunnels'),
           NavigationDestination(icon: Icon(Icons.terminal), label: 'UART0'),
-          NavigationDestination(icon: Icon(Icons.memory), label: 'Flash/OTA'),
+          NavigationDestination(icon: Icon(Icons.memory), label: 'NVS/OTA'),
         ],
       ),
     );
@@ -121,15 +125,13 @@ class _HardwareTopBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final Esp32S3Chip chip = context.watch<Esp32S3Chip>();
-    final Color relayColor = chip.safetyLock
+    final Color relayColor = (chip.safetyLock || chip.emergencyActive)
         ? ChipColors.rose
         : (chip.isMotorRunning ? ChipColors.emerald : ChipColors.slate);
     final Color wireColor = chip.wireClientCount > 0
         ? ChipColors.emerald
         : (chip.wireServerRunning ? ChipColors.amber : ChipColors.slate);
-    final Color wifiColor = chip.radioClientCount > 0
-        ? ChipColors.emerald
-        : (chip.radioServerRunning ? ChipColors.cyan : ChipColors.slate);
+    final bool is4g = chip.commLinkMode == CommLinkMode.online4g;
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -149,13 +151,11 @@ class _HardwareTopBar extends StatelessWidget {
             onLongPress: chip.factoryResetBoot,
           ),
           const Spacer(),
-          const _Led('PWR', ChipColors.emerald),
-          const SizedBox(width: 8),
           _Led(chip.safetyLock ? 'LOCK' : 'IO21', relayColor),
           const SizedBox(width: 8),
           _Led('WIRE', wireColor),
           const SizedBox(width: 8),
-          _Led('WIFI', wifiColor),
+          _Led(is4g ? '4G' : 'LOCAL', is4g ? ChipColors.emerald : ChipColors.cyan),
         ],
       ),
     );
@@ -171,8 +171,7 @@ class _Btn extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return GestureDetector(
-      onTap: onTap,
-      onLongPress: onLongPress,
+      onTap: onTap, onLongPress: onLongPress,
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
         decoration: BoxDecoration(
@@ -197,11 +196,9 @@ class _Led extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         Container(
-          width: 8,
-          height: 8,
+          width: 8, height: 8,
           decoration: BoxDecoration(
-            color: color,
-            shape: BoxShape.circle,
+            color: color, shape: BoxShape.circle,
             boxShadow: <BoxShadow>[BoxShadow(color: color.withValues(alpha: 0.55), blurRadius: 5)],
           ),
         ),

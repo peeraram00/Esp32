@@ -5,6 +5,7 @@ enum PinCategory {
   flashLocked,
   psramLocked,
   system,
+  uartModem,
   spare,
 }
 
@@ -20,13 +21,8 @@ class Esp32PinSpec {
   final String hwName;
   final String netLabel;
   final PinCategory category;
-
-  bool get isLocked =>
-      category == PinCategory.flashLocked || category == PinCategory.psramLocked;
 }
 
-/// Complete real ESP32-S3-WROOM-1-N16R8 GPIO map (GPIO0..GPIO48).
-/// GPIO26..32 = Internal 16MB SPI Flash; GPIO33..37 = Internal 8MB Octal (OPI) PSRAM.
 const List<Esp32PinSpec> kEsp32S3N16R8Pins = <Esp32PinSpec>[
   Esp32PinSpec(gpio: 0, hwName: 'GPIO0 / BOOT', netLabel: 'STRAPPING_BOOT', category: PinCategory.system),
   Esp32PinSpec(gpio: 1, hwName: 'ADC1_CH0', netLabel: 'ZMPT_PHASE_R', category: PinCategory.adc1In),
@@ -69,8 +65,8 @@ const List<Esp32PinSpec> kEsp32S3N16R8Pins = <Esp32PinSpec>[
   Esp32PinSpec(gpio: 42, hwName: 'GPIO42', netLabel: 'NTC_MUX_S3', category: PinCategory.gpioOut),
   Esp32PinSpec(gpio: 43, hwName: 'U0TXD', netLabel: 'UART0_SERIAL_TX', category: PinCategory.system),
   Esp32PinSpec(gpio: 44, hwName: 'U0RXD', netLabel: 'UART0_SERIAL_RX', category: PinCategory.system),
-  Esp32PinSpec(gpio: 45, hwName: 'GPIO45', netLabel: 'SPARE_IO45', category: PinCategory.spare),
-  Esp32PinSpec(gpio: 46, hwName: 'GPIO46', netLabel: 'SPARE_IO46', category: PinCategory.spare),
+  Esp32PinSpec(gpio: 45, hwName: 'U1TXD', netLabel: 'EC200U_4G_TX', category: PinCategory.uartModem),
+  Esp32PinSpec(gpio: 46, hwName: 'U1RXD', netLabel: 'EC200U_4G_RX', category: PinCategory.uartModem),
   Esp32PinSpec(gpio: 47, hwName: 'GPIO47', netLabel: 'LORA_DIO1_IRQ', category: PinCategory.spare),
   Esp32PinSpec(gpio: 48, hwName: 'RGB_LED', netLabel: 'NEOPIXEL_STATUS', category: PinCategory.gpioOut),
 ];

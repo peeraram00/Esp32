@@ -19,20 +19,14 @@ class _SerialUartScreenState extends State<SerialUartScreen> {
 
   Color _colorFor(LogCategory c) {
     switch (c) {
-      case LogCategory.boot:
-        return ChipColors.textPrimary;
-      case LogCategory.safety:
-        return ChipColors.rose;
-      case LogCategory.zmpt:
-        return ChipColors.cyan;
-      case LogCategory.wire:
-        return ChipColors.emerald;
-      case LogCategory.radio:
-        return ChipColors.emerald;
-      case LogCategory.nvs:
-        return ChipColors.amber;
-      case LogCategory.crypto:
-        return ChipColors.violet;
+      case LogCategory.boot: return ChipColors.textPrimary;
+      case LogCategory.safety: return ChipColors.rose;
+      case LogCategory.zmpt: return ChipColors.cyan;
+      case LogCategory.wire: return ChipColors.emerald;
+      case LogCategory.modem4g: return ChipColors.amber;
+      case LogCategory.radio: return ChipColors.emerald;
+      case LogCategory.nvs: return ChipColors.amber;
+      case LogCategory.schedule: return ChipColors.violet;
     }
   }
 
@@ -41,8 +35,7 @@ class _SerialUartScreenState extends State<SerialUartScreen> {
     final Esp32S3Chip chip = context.watch<Esp32S3Chip>();
     final List<SerialLogEntry> src = _paused ? _frozen : chip.logs;
     final List<SerialLogEntry> list = _filter == null
-        ? src
-        : src.where((SerialLogEntry e) => e.category == _filter).toList();
+        ? src : src.where((SerialLogEntry e) => e.category == _filter).toList();
 
     return Column(
       children: <Widget>[
@@ -87,9 +80,7 @@ class _SerialUartScreenState extends State<SerialUartScreen> {
               const SizedBox(width: 8),
               OutlinedButton.icon(
                 onPressed: () {
-                  final String txt = list
-                      .map((SerialLogEntry e) => '[${e.timestamp}][${e.category.name.toUpperCase()}] ${e.message}')
-                      .join('\n');
+                  final String txt = list.map((SerialLogEntry e) => '[${e.timestamp}][${e.category.name.toUpperCase()}] ${e.message}').join('\n');
                   Clipboard.setData(ClipboardData(text: txt));
                 },
                 icon: const Icon(Icons.copy, size: 16),
@@ -118,8 +109,7 @@ class _SerialUartScreenState extends State<SerialUartScreen> {
                   child: Text(
                     '[${e.timestamp}] [${e.category.name.toUpperCase()}] ${e.message}',
                     style: TextStyle(
-                      fontSize: 10.5,
-                      fontFamily: 'monospace',
+                      fontSize: 10.5, fontFamily: 'monospace',
                       color: e.severity == 'error' ? ChipColors.rose : _colorFor(e.category),
                     ),
                   ),

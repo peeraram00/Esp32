@@ -21,7 +21,7 @@ class MemoryOtaScreen extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Text('Core 0 (Radio/Tunnel): ${chip.core0LoopUs} µs • Core 1 (ADC/DSP): ${chip.core1LoopUs} µs',
+              Text('Core 0 (Radio/4G): ${chip.core0LoopUs} µs • Core 1 (ADC/DSP): ${chip.core1LoopUs} µs',
                   style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: ChipColors.cyan)),
               const SizedBox(height: 8),
               Text('Internal SRAM: ${usedKb.toStringAsFixed(1)} / 512.0 KB used (Free: ${sram['free']} KB)',
@@ -36,7 +36,7 @@ class MemoryOtaScreen extends StatelessWidget {
         ),
         const SizedBox(height: 10),
         _MemCard(
-          title: 'NVS FLASH PARTITION (WEAR COUNTER: ${chip.nvsWriteCount} WRITES)',
+          title: 'USER & ADMIN NVS FLASH (WEAR: ${chip.nvsWriteCount} WRITES)',
           child: Column(
             children: <Widget>[
               Align(
@@ -67,8 +67,7 @@ class MemoryOtaScreen extends StatelessWidget {
               const SizedBox(height: 6),
               LinearProgressIndicator(value: chip.otaChunksReceived / chip.otaTotalChunks, minHeight: 8),
               SwitchListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
+                dense: true, contentPadding: EdgeInsets.zero,
                 title: const Text('Inject Boot Failure (Test 30s Watchdog Rollback)', style: TextStyle(fontSize: 11.5)),
                 value: chip.injectBootFailure,
                 onChanged: (bool v) { chip.injectBootFailure = v; chip.triggerRefresh(); },
