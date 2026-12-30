@@ -94,11 +94,14 @@ ZmptDspResult processZmptRawBuffer(
   }
   final double dcR = sumR / n, dcY = sumY / n, dcB = sumB / n;
 
-  double sqR = 0.0, sqY = 0.0, sqB = 0.0, crossSum = 0.0;
+  double sqR = 0.0, sqY = 0.0, sqB = 0.0;
+  double sqRY = 0.0, sqYB = 0.0, sqBR = 0.0, crossSum = 0.0;
   double vRPrev = rawR[n - 1] - dcR, vYPrev = rawY[n - 1] - dcY;
   for (int i = 0; i < n; i++) {
     final double vR = rawR[i] - dcR, vY = rawY[i] - dcY, vB = rawB[i] - dcB;
     sqR += vR * vR; sqY += vY * vY; sqB += vB * vB;
+    final double vRY = vR - vY, vYB = vY - vB, vBR = vB - vR;
+    sqRY += vRY * vRY; sqYB += vYB * vYB; sqBR += vBR * vBR;
     crossSum += (vY * vRPrev) - (vR * vYPrev);
     vRPrev = vR; vYPrev = vY;
   }
@@ -106,9 +109,10 @@ ZmptDspResult processZmptRawBuffer(
   final double vrLn = _round1(math.sqrt(sqR / n) * kZmptVoltsPerAdcRms);
   final double vyLn = _round1(math.sqrt(sqY / n) * kZmptVoltsPerAdcRms);
   final double vbLn = _round1(math.sqrt(sqB / n) * kZmptVoltsPerAdcRms);
-  final double vrLL = _round1(vrLn * kSqrt3);
-  final double vyLL = _round1(vyLn * kSqrt3);
-  final double vbLL = _round1(vbLn * kSqrt3);
+  // True sample-by-sample Phase-to-Phase RMS (RY, YB, BR)
+  final double vrLL = _round1(math.sqrt(sqRY / n) * kZmptVoltsPerAdcRms);
+  final double vyLL = _round1(math.sqrt(sqYB / n) * kZmptVoltsPerAdcRms);
+  final double vbLL = _round1(math.sqrt(sqBR / n) * kZmptVoltsPerAdcRms);
 
   final double minLL = math.min(vrLL, math.min(vyLL, vbLL));
   final double maxLL = math.max(vrLL, math.max(vyLL, vbLL));
