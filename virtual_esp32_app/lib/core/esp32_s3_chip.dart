@@ -590,11 +590,24 @@ class Esp32S3Chip extends ChangeNotifier {
       }
       stabilityCountdown = adminStabilityDurationSec;
       if (isMotorRunning) {
-        final String reason = !isolator
-            ? 'ISOLATOR_TRIP'
-            : (!allFusesHealthy
-                ? 'FUSE_BREAK'
-                : (latestZmpt.reverseSequence ? 'REVERSE_SEQUENCE' : latestZmpt.voltageFaultType));
+        String reason;
+        if (!isolator) {
+          reason = 'ISOLATOR_TRIP';
+        } else if (!fuseR && !fuseY && !fuseB && latestZmpt.vrLn < 30 && latestZmpt.vyLn < 30 && latestZmpt.vbLn < 30) {
+          reason = 'GRID_OUTAGE';
+        } else if (fuseR && latestZmpt.vrLn < 30) {
+          reason = 'FUSE_R_BREAK';
+        } else if (fuseY && latestZmpt.vyLn < 30) {
+          reason = 'FUSE_Y_BREAK';
+        } else if (fuseB && latestZmpt.vbLn < 30) {
+          reason = 'FUSE_B_BREAK';
+        } else if (!allFusesHealthy) {
+          reason = 'SINGLE_PHASING';
+        } else if (latestZmpt.reverseSequence) {
+          reason = 'REVERSE_SEQUENCE';
+        } else {
+          reason = latestZmpt.voltageFaultType;
+        }
         stopMotor(reason: reason);
         _tripSemiCritical(
           reason,
