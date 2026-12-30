@@ -114,11 +114,14 @@
       <div class="title">GPIO1–3: ZMPT101B 3-Phase Raw ADC (40 Samples @ 50Hz)</div>
       <canvas id="scope" width="360" height="105"></canvas>
       <div class="row" style="margin:8px 0">
-        <button onclick="setZmptPreset('NORMAL')">Normal 412V</button>
-        <button onclick="setZmptPreset('SINGLE')">Single-Ph</button>
-        <button onclick="setZmptPreset('CUT')">Grid Cut</button>
-        <button onclick="setZmptPreset('REVERSE')">Reverse R-B-Y</button>
-        <button onclick="setZmptPreset('OVERVOLT')">Over-V 480V</button>
+        <button onclick="setCascade('NORMAL')">Normal 230V</button>
+        <button onclick="setCascade('FUSE_R')">Fuse-R Break</button>
+        <button onclick="setCascade('FUSE_Y')">Fuse-Y Break</button>
+        <button onclick="setCascade('FUSE_B')">Fuse-B Break</button>
+        <button onclick="setCascade('SINGLE')">Single-Ph (Opto)</button>
+        <button onclick="setCascade('CUT')">Grid Cut</button>
+        <button onclick="setCascade('REVERSE')">Reverse R-B-Y</button>
+        <button onclick="setCascade('OVERVOLT')">Over-V</button>
       </div>
       <div class="between"><span class="lbl">Phase R Peak (IO1)</span><span class="val" id="vR">1365</span></div>
       <input type="range" id="sR" min="0" max="1850" value="1365" oninput="syncSensorSliders()" />
@@ -347,6 +350,48 @@ function buildGpioUi() {
     };
     wrap.appendChild(b);
   });
+}
+
+function setCascade(mode) {
+  state.reverse = (mode === 'REVERSE');
+  // Optocoupler convention: IO15/16/17 => 1=Grid Healthy/Mains Present (LOW fault), 0=Trip/Break
+  if (mode === 'NORMAL' || mode === 'REVERSE') {
+    state.peakR = 1320; state.peakY = 1320; state.peakB = 1320;
+    state.gpio[15] = 1; state.gpio[16] = 1; state.gpio[17] = 1;
+    state.physMode = 'NORMAL';
+  } else if (mode === 'FUSE_R') {
+    state.peakR = 0; state.peakY = 1315; state.peakB = 1325;
+    state.gpio[15] = 0; state.gpio[16] = 1; state.gpio[17] = 1;
+    state.physMode = 'OVERLOAD';
+    state.ntcTemp['contactor'] = Math.min(82, state.ntcTemp['contactor'] + 18);
+    state.ntcTemp['mo_1'] = Math.min(82, state.ntcTemp['mo_1'] + 15);
+  } else if (mode === 'FUSE_Y') {
+    state.peakR = 1325; state.peakY = 0; state.peakB = 1315;
+    state.gpio[15] = 1; state.gpio[16] = 0; state.gpio[17] = 1;
+    state.physMode = 'OVERLOAD';
+    state.ntcTemp['contactor'] = Math.min(82, state.ntcTemp['contactor'] + 18);
+    state.ntcTemp['mo_2'] = Math.min(82, state.ntcTemp['mo_2'] + 15);
+  } else if (mode === 'FUSE_B') {
+    state.peakR = 1315; state.peakY = 1325; state.peakB = 0;
+    state.gpio[15] = 1; state.gpio[16] = 1; state.gpio[17] = 0;
+    state.physMode = 'OVERLOAD';
+    state.ntcTemp['contactor'] = Math.min(82, state.ntcTemp['contactor'] + 18);
+    state.ntcTemp['mo_3'] = Math.min(82, state.ntcTemp['mo_3'] + 15);
+  } else if (mode === 'SINGLE') {
+    state.peakR = 1310; state.peakY = 0; state.peakB = 920;
+    state.gpio[15] = 1; state.gpio[16] = 0; state.gpio[17] = 1;
+    state.physMode = 'OVERLOAD';
+  } else if (mode === 'CUT') {
+    state.peakR = 0; state.peakY = 0; state.peakB = 0;
+    state.gpio[15] = 0; state.gpio[16] = 0; state.gpio[17] = 0;
+  } else if (mode === 'OVERVOLT') {
+    state.peakR = 1580; state.peakY = 1585; state.peakB = 1590;
+    state.gpio[15] = 1; state.gpio[16] = 1; state.gpio[17] = 1;
+  }
+  document.getElementById('sR').value = state.peakR;
+  document.getElementById('sY').value = state.peakY;
+  document.getElementById('sB').value = state.peakB;
+  buildGpioUi(); buildNtcUi(); syncSensorSliders(); sendPinFrame();
 }
 
 function setZmptPreset(p) {
