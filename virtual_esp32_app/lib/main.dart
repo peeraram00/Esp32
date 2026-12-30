@@ -2,87 +2,92 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
-import 'comms/local_ws_server.dart';
-import 'core/virtual_esp32_core.dart';
-import 'screens/internals_screen.dart';
-import 'screens/provisioning_screen.dart';
-import 'screens/raw_sensor_bench_screen.dart';
-import 'screens/serial_monitor_screen.dart';
-import 'theme/bench_theme.dart';
+import 'comms/pin_tunnel_server.dart';
+import 'comms/radio_ws_server.dart';
+import 'core/esp32_s3_chip.dart';
+import 'screens/board_pins_screen.dart';
+import 'screens/memory_ota_screen.dart';
+import 'screens/radio_tunnel_screen.dart';
+import 'screens/serial_uart_screen.dart';
+import 'theme/chip_theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   SystemChrome.setPreferredOrientations(<DeviceOrientation>[
     DeviceOrientation.portraitUp,
   ]);
-  runApp(const VirtualEsp32App());
+  runApp(const PureEsp32N16R8App());
 }
 
-class VirtualEsp32App extends StatefulWidget {
-  const VirtualEsp32App({super.key, this.autoStartServer = true});
-  final bool autoStartServer;
+class PureEsp32N16R8App extends StatefulWidget {
+  const PureEsp32N16R8App({super.key, this.autoStartServers = true});
+  final bool autoStartServers;
 
   @override
-  State<VirtualEsp32App> createState() => _VirtualEsp32AppState();
+  State<PureEsp32N16R8App> createState() => _PureEsp32N16R8AppState();
 }
 
-class _VirtualEsp32AppState extends State<VirtualEsp32App> {
-  late final VirtualEsp32Core _core;
-  late final LocalWsServer _wsServer;
+class _PureEsp32N16R8AppState extends State<PureEsp32N16R8App> {
+  late final Esp32S3Chip _chip;
+  late final RadioWsServer _radioServer;
+  late final PinTunnelServer _wireServer;
 
   @override
   void initState() {
     super.initState();
-    _core = VirtualEsp32Core();
-    _wsServer = LocalWsServer(core: _core);
-    _core.init().then((_) {
-      if (widget.autoStartServer && mounted) {
-        _wsServer.start();
+    _chip = Esp32S3Chip();
+    _radioServer = RadioWsServer(chip: _chip);
+    _wireServer = PinTunnelServer(chip: _chip);
+    _chip.init().then((_) {
+      if (widget.autoStartServers && mounted) {
+        _wireServer.start();
+        _radioServer.start();
       }
     });
   }
 
   @override
   void dispose() {
-    _wsServer.stop();
-    _core.dispose();
+    _wireServer.stop();
+    _radioServer.stop();
+    _chip.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     return MultiProvider(
-      providers: <ChangeNotifierProvider<VirtualEsp32Core>>[
-        ChangeNotifierProvider<VirtualEsp32Core>.value(value: _core),
+      providers: <Provider<Object>>[
+        Provider<RadioWsServer>.value(value: _radioServer),
+        Provider<PinTunnelServer>.value(value: _wireServer),
       ],
-      child: Provider<LocalWsServer>.value(
-        value: _wsServer,
+      child: ChangeNotifierProvider<Esp32S3Chip>.value(
+        value: _chip,
         child: MaterialApp(
-          title: 'Virtual ESP32-S3',
+          title: 'ESP32-S3-N16R8',
           debugShowCheckedModeBanner: false,
-          theme: buildBenchTheme(),
-          home: const _BenchShell(),
+          theme: buildChipTheme(),
+          home: const _ChipShell(),
         ),
       ),
     );
   }
 }
 
-class _BenchShell extends StatefulWidget {
-  const _BenchShell();
+class _ChipShell extends StatefulWidget {
+  const _ChipShell();
 
   @override
-  State<_BenchShell> createState() => _BenchShellState();
+  State<_ChipShell> createState() => _ChipShellState();
 }
 
-class _BenchShellState extends State<_BenchShell> {
+class _ChipShellState extends State<_ChipShell> {
   int _tab = 0;
-
-  static const List<Widget> _pages = <Widget>[
-    ProvisioningScreen(),
-    RawSensorBenchScreen(),
-    SerialMonitorScreen(),
-    InternalsScreen(),
+  static const List<Widget> _tabs = <Widget>[
+    BoardPinsScreen(),
+    RadioTunnelScreen(),
+    SerialUartScreen(),
+    MemoryOtaScreen(),
   ];
 
   @override
@@ -91,8 +96,8 @@ class _BenchShellState extends State<_BenchShell> {
       body: SafeArea(
         child: Column(
           children: <Widget>[
-            const _TopHardwareStrip(),
-            Expanded(child: IndexedStack(index: _tab, children: _pages)),
+            const _HardwareTopBar(),
+            Expanded(child: IndexedStack(index: _tab, children: _tabs)),
           ],
         ),
       ),
@@ -100,91 +105,65 @@ class _BenchShellState extends State<_BenchShell> {
         selectedIndex: _tab,
         onDestinationSelected: (int i) => setState(() => _tab = i),
         destinations: const <NavigationDestination>[
-          NavigationDestination(icon: Icon(Icons.qr_code_2), label: 'Provision'),
-          NavigationDestination(icon: Icon(Icons.tune), label: 'Sensors'),
-          NavigationDestination(icon: Icon(Icons.terminal), label: 'Serial'),
-          NavigationDestination(icon: Icon(Icons.memory), label: 'Internals'),
+          NavigationDestination(icon: Icon(Icons.developer_board), label: 'N16R8 Pins'),
+          NavigationDestination(icon: Icon(Icons.settings_input_hdmi), label: 'Tunnel/WiFi'),
+          NavigationDestination(icon: Icon(Icons.terminal), label: 'UART0'),
+          NavigationDestination(icon: Icon(Icons.memory), label: 'Flash/OTA'),
         ],
       ),
     );
   }
 }
 
-class _TopHardwareStrip extends StatelessWidget {
-  const _TopHardwareStrip();
+class _HardwareTopBar extends StatelessWidget {
+  const _HardwareTopBar();
 
   @override
   Widget build(BuildContext context) {
-    final VirtualEsp32Core core = context.watch<VirtualEsp32Core>();
-    final Color relayColor = core.safetyLock
-        ? BenchColors.rose
-        : (core.isMotorRunning ? BenchColors.emerald : BenchColors.slate);
-    final String relayLabel =
-        core.safetyLock ? 'LOCK' : (core.isMotorRunning ? 'RELAY' : 'OFF');
-    final Color wifiColor = core.connectedClientCount > 0
-        ? BenchColors.emerald
-        : (core.wsServerRunning ? BenchColors.amber : BenchColors.slate);
+    final Esp32S3Chip chip = context.watch<Esp32S3Chip>();
+    final Color relayColor = chip.safetyLock
+        ? ChipColors.rose
+        : (chip.isMotorRunning ? ChipColors.emerald : ChipColors.slate);
+    final Color wireColor = chip.wireClientCount > 0
+        ? ChipColors.emerald
+        : (chip.wireServerRunning ? ChipColors.amber : ChipColors.slate);
+    final Color wifiColor = chip.radioClientCount > 0
+        ? ChipColors.emerald
+        : (chip.radioServerRunning ? ChipColors.cyan : ChipColors.slate);
 
     return Container(
-      padding: const EdgeInsets.fromLTRB(10, 8, 10, 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: const BoxDecoration(
-        color: BenchColors.surface,
-        border: Border(bottom: BorderSide(color: BenchColors.border)),
+        color: ChipColors.surface,
+        border: Border(bottom: BorderSide(color: ChipColors.border)),
       ),
-      child: Column(
+      child: Row(
         children: <Widget>[
-          Row(
-            children: <Widget>[
-              _HwBtn(label: 'EN', onTap: () => core.softRebootEn()),
-              const SizedBox(width: 6),
-              _HwBtn(
-                label: 'BOOT',
-                onTap: () {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Long-press BOOT for Factory Reset')),
-                  );
-                },
-                onLongPress: () => core.factoryResetBoot(),
-              ),
-              const Spacer(),
-              _LedDot('PWR', BenchColors.emerald),
-              const SizedBox(width: 8),
-              _LedDot(relayLabel, relayColor),
-              const SizedBox(width: 8),
-              _LedDot('BLE', BenchColors.slate),
-              const SizedBox(width: 8),
-              _LedDot('Wi-Fi', wifiColor),
-            ],
+          _Btn('EN', onTap: chip.softRebootEn),
+          const SizedBox(width: 6),
+          _Btn(
+            'BOOT',
+            onTap: () => ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Long-press BOOT to wipe NVS flash')),
+            ),
+            onLongPress: chip.factoryResetBoot,
           ),
-          const SizedBox(height: 4),
-          Row(
-            children: <Widget>[
-              Text(
-                'LiFePO4 ${core.batteryVoltage.toStringAsFixed(2)}V (${core.batteryPercent}%)',
-                style: TextStyle(
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w700,
-                  color: core.batteryPercent < 30 ? BenchColors.rose : BenchColors.textMuted,
-                ),
-              ),
-              Expanded(
-                child: Slider(
-                  value: core.batteryVoltage.clamp(2.50, 3.65),
-                  min: 2.50,
-                  max: 3.65,
-                  onChanged: (double v) { core.batteryVoltage = v; core.triggerRefresh(); },
-                ),
-              ),
-            ],
-          ),
+          const Spacer(),
+          const _Led('PWR', ChipColors.emerald),
+          const SizedBox(width: 8),
+          _Led(chip.safetyLock ? 'LOCK' : 'IO21', relayColor),
+          const SizedBox(width: 8),
+          _Led('WIRE', wireColor),
+          const SizedBox(width: 8),
+          _Led('WIFI', wifiColor),
         ],
       ),
     );
   }
 }
 
-class _HwBtn extends StatelessWidget {
-  const _HwBtn({required this.label, required this.onTap, this.onLongPress});
+class _Btn extends StatelessWidget {
+  const _Btn(this.label, {required this.onTap, this.onLongPress});
   final String label;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
@@ -197,9 +176,9 @@ class _HwBtn extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
         decoration: BoxDecoration(
-          color: BenchColors.surfaceAlt,
+          color: ChipColors.surfaceAlt,
           borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: BenchColors.border),
+          border: Border.all(color: ChipColors.border),
         ),
         child: Text(label, style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800)),
       ),
@@ -207,8 +186,8 @@ class _HwBtn extends StatelessWidget {
   }
 }
 
-class _LedDot extends StatelessWidget {
-  const _LedDot(this.label, this.color);
+class _Led extends StatelessWidget {
+  const _Led(this.label, this.color);
   final String label;
   final Color color;
 

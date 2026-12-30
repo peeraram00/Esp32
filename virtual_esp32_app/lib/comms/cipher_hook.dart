@@ -8,7 +8,7 @@ abstract class CipherHook {
 
 class PlainJsonCipherHook implements CipherHook {
   @override
-  String get modeLabel => 'PLAIN_JSON (AES-256-GCM ready)';
+  String get modeLabel => 'PLAIN_JSON (Phase 2 AES-256-GCM ready)';
 
   @override
   String encryptFrame(Map<String, dynamic> payload) => jsonEncode(payload);
@@ -20,9 +20,7 @@ class PlainJsonCipherHook implements CipherHook {
       if (decoded is Map) {
         final Map<String, dynamic> out = <String, dynamic>{};
         decoded.forEach((Object? k, Object? v) {
-          if (k != null) {
-            out[k.toString()] = v;
-          }
+          if (k != null) out[k.toString()] = v;
         });
         return out;
       }
