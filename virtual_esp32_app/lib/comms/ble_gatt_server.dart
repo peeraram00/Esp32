@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:ble_peripheral/ble_peripheral.dart';
+import 'package:permission_handler/permission_handler.dart';
 import '../core/esp32_s3_chip.dart';
 
 class BleGattServer {
@@ -18,6 +19,16 @@ class BleGattServer {
   Future<void> start() async {
     if (_running) return;
     try {
+      final statuses = await <Permission>[
+        Permission.bluetoothAdvertise,
+        Permission.bluetoothConnect,
+        Permission.bluetoothScan,
+      ].request();
+      if (statuses[Permission.bluetoothConnect]?.isGranted != true ||
+          statuses[Permission.bluetoothAdvertise]?.isGranted != true) {
+        chip.addLog(LogCategory.radio, 'warn', 'BLE permission denied — allow Nearby Devices in settings');
+        return;
+      }
       await BlePeripheral.initialize();
       await BlePeripheral.addService(
         BleService(
