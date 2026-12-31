@@ -1,0 +1,31 @@
+13:enum MotorRunSource { none, manual, auto, motorSchedule, dailyWindow }
+94:  bool motorScheduleActive = false;
+95:  int motorScheduleRemainingSec = 0;
+96:  int motorScheduleTotalSec = 0;
+99:  bool dailyWindowEnabled = false;
+284:  bool get autoLockedBySchedule => motorScheduleActive || dailyWindowEnabled;
+719:    if (dailyWindowEnabled) {
+733:        if (motorScheduleActive) {
+734:          motorScheduleActive = false;
+735:          motorScheduleRemainingSec = 0;
+742:            tryStartMotor(source: MotorRunSource.dailyWindow);
+747:      } else if (isMotorRunning && runSource == MotorRunSource.dailyWindow) {
+754:    if (motorScheduleActive) {
+755:      if (motorScheduleRemainingSec <= 0) {
+756:        motorScheduleActive = false;
+757:        if (isMotorRunning && runSource == MotorRunSource.motorSchedule) {
+763:          tryStartMotor(source: MotorRunSource.motorSchedule);
+764:        } else if (runSource == MotorRunSource.motorSchedule) {
+765:          motorScheduleRemainingSec--;
+825:    motorScheduleActive = false;
+826:    motorScheduleRemainingSec = 0;
+924:        motorScheduleActive = false;
+925:        motorScheduleRemainingSec = 0;
+926:        if (isMotorRunning && runSource == MotorRunSource.motorSchedule) stopMotor(reason: 'SCHEDULE_CANCEL');
+932:        motorScheduleActive = true;
+933:        motorScheduleTotalSec = mins * 60;
+934:        motorScheduleRemainingSec = mins * 60;
+939:      dailyWindowEnabled = msg['enabled'] == true;
+945:      if (dailyWindowEnabled && autoMode) {
+1164:    if (motorScheduleActive || dailyWindowEnabled) mask |= (1 << 7);
+1237:    estopUnlockEpochMs = 0; motorScheduleActive = false; dailyWindowEnabled = false;

@@ -947,8 +947,55 @@ class Esp32S3Chip extends ChangeNotifier {
         addLog(LogCategory.schedule, 'info', 'Auto Rocker turned OFF & locked for Daily Window');
       }
       _commitNvs('daily_window');
-    } else if (action == 'SYNC_TIME' && msg['epoch_sec'] is num) {
-      final int targetSec = (msg['epoch_sec'] as num).toInt();
+    } else if (action == 'SET_WINDOW_SCHEDULE') {
+      if (msg['unix_time'] is num) {
+        final int targetSec = (msg['unix_time'] as num).toInt();
+        _clockOffsetSec = targetSec - (DateTime.now().millisecondsSinceEpoch ~/ 1000);
+      }
+      final String mode = (msg['mode'] ?? '').toString().toUpperCase();
+      final String wStart = (msg['window_start'] ?? '00:00').toString();
+      final String wEnd = (msg['window_end'] ?? '23:59').toString();
+      final int durMin = (msg['duration_minutes'] is num) ? (msg['duration_minutes'] as num).toInt() : 0;
+
+      int parseHHMM(String hhmm, int fallback) {
+        final parts = hhmm.split(':');
+        if (parts.length != 2) return fallback;
+        final h = int.tryParse(parts[0]) ?? 0;
+        final m = int.tryParse(parts[1]) ?? 0;
+        return (h * 60 + m).clamp(0, 1439);
+      }
+
+      if (mode == 'DAILY_WINDOW' || (wStart != '00:00' && wEnd != '23:59')) {
+        dailyWindowEnabled = true;
+        dailyStartMin = parseHHMM(wStart, dailyStartMin);
+        dailyEndMin = parseHHMM(wEnd, dailyEndMin);
+        if (durMin > 0) {
+          motorScheduleActive = true;
+          motorScheduleTotalSec = durMin * 60;
+          motorScheduleRemainingSec = durMin * 60;
+        }
+        addLog(LogCategory.schedule, 'ok', 'Daily Window set: $wStart-$wEnd (${durMin}m)');
+      } else if (durMin > 0) {
+        dailyWindowEnabled = false;
+        motorScheduleActive = true;
+        motorScheduleTotalSec = durMin * 60;
+        motorScheduleRemainingSec = durMin * 60;
+        addLog(LogCategory.schedule, 'ok', 'Motor Schedule set: ${durMin}m (Grid-fail pause active)');
+      }
+      _commitNvs('daily_window');
+      _emitNow();
+    } else if (action == 'CANCEL_SCHEDULE') {
+      motorScheduleActive = false;
+      motorScheduleRemainingSec = 0;
+      dailyWindowEnabled = false;
+      if (isMotorRunning && (runSource == MotorRunSource.motorSchedule || runSource == MotorRunSource.dailyWindow)) {
+        stopMotor(reason: 'SCHEDULE_CANCEL');
+      }
+      _commitNvs('daily_window');
+      addLog(LogCategory.schedule, 'ok', 'Schedule cancelled by user');
+      _emitNow();
+    } else if (action == 'SYNC_TIME' && (msg['unix_time'] is num || msg['epoch_sec'] is num)) {
+      final int targetSec = ((msg['unix_time'] ?? msg['epoch_sec']) as num).toInt();
       _clockOffsetSec = targetSec - (DateTime.now().millisecondsSinceEpoch ~/ 1000);
       addLog(LogCategory.schedule, 'ok', 'RTC clock synced (offset=${_clockOffsetSec}s)');
     } else if (action == 'SET_PRESSURE_CONFIG' || action == 'SET_PRESSURE_LIMITS') {
@@ -982,10 +1029,13 @@ class Esp32S3Chip extends ChangeNotifier {
       if (msg['maintenance_mode'] is bool) adminMaintenanceMode = msg['maintenance_mode'] == true;
       _commitNvs('admin_config');
     } else if (action == 'ACK_CRITICAL' || action == 'DISMISS_ALARM') {
+      final String ackInc = msg['incident_id']?.toString() ?? '';
       criticalAlarmAcked = true;
-      addLog(LogCategory.safety, 'ok', 'Critical siren ACKed (Safety Lock stays latched)');
+      addLog(LogCategory.safety, 'ok', 'Critical siren ACKed [id=$ackInc] (Safety Lock stays latched)');
     } else if (action == 'ACK_SEMI_CRITICAL') {
+      final String ackInc = msg['incident_id']?.toString() ?? '';
       semiAlarmAcked = true;
+      addLog(LogCategory.safety, 'ok', 'Semi-critical ACKed [id=$ackInc]');
       autoRestartBlocked = false;
       pressureTripType = 'NORMAL';
       if (voltageFaultType == 'OVERLOAD' || voltageFaultType == 'DRY_RUN') {
@@ -1184,6 +1234,17 @@ class Esp32S3Chip extends ChangeNotifier {
       'f': faultCode,
       'c': stabilityCountdown,
       'r': activeRssi,
+      'b': batteryPercent,
+      'bv': double.parse(batteryVoltage.toStringAsFixed(2)),
+      'schedule_active': motorScheduleActive || dailyWindowEnabled,
+      'schedule_remaining_seconds': motorScheduleRemainingSec,
+      'schedule_duration_minutes': motorScheduleTotalSec ~/ 60,
+      'schedule_window_start': dailyWindowEnabled
+          ? '${(dailyStartMin ~/ 60).toString().padLeft(2, '0')}:${(dailyStartMin % 60).toString().padLeft(2, '0')}'
+          : '00:00',
+      'schedule_window_end': dailyWindowEnabled
+          ? '${(dailyEndMin ~/ 60).toString().padLeft(2, '0')}:${(dailyEndMin % 60).toString().padLeft(2, '0')}'
+          : '23:59',
     };
 
     if (includeGps && modemGpsFix && (modemLat != 0.0 || modemLon != 0.0)) {
