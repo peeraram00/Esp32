@@ -60,7 +60,9 @@ class ModemTunnelServer {
             d.forEach((Object? k, Object? v) { if (k != null) map[k.toString()] = v; });
             chip.ingestModemFrame(map);
           }
-        } catch (_) {}
+        } catch (_) {
+          chip.handleControlCommand(<String, dynamic>{'action': raw.trim()}, origin: 'CLOUD_4G');
+        }
       },
       onDone: () { _clients.remove(ws); chip.setModemServerState(clients: _clients.length); },
       onError: (_) { _clients.remove(ws); chip.setModemServerState(clients: _clients.length); },

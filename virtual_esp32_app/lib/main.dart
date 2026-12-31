@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 
 import 'comms/modem_tunnel_server.dart';
 import 'comms/pin_tunnel_server.dart';
+import 'comms/ble_gatt_server.dart';
 import 'comms/radio_ws_server.dart';
 import 'core/esp32_s3_chip.dart';
 import 'screens/board_pins_screen.dart';
@@ -31,6 +32,7 @@ class _PureEsp32N16R8AppState extends State<PureEsp32N16R8App> {
   late final RadioWsServer _radioServer;
   late final PinTunnelServer _wireServer;
   late final ModemTunnelServer _modemServer;
+  late final BleGattServer _bleServer;
 
   @override
   void initState() {
@@ -39,11 +41,13 @@ class _PureEsp32N16R8AppState extends State<PureEsp32N16R8App> {
     _radioServer = RadioWsServer(chip: _chip);
     _wireServer = PinTunnelServer(chip: _chip);
     _modemServer = ModemTunnelServer(chip: _chip);
+    _bleServer = BleGattServer(chip: _chip);
     _chip.init().then((_) {
       if (widget.autoStartServers && mounted) {
         _wireServer.start();
         _modemServer.start();
         _radioServer.start();
+        _bleServer.start();
       }
     });
   }
@@ -53,6 +57,7 @@ class _PureEsp32N16R8AppState extends State<PureEsp32N16R8App> {
     _wireServer.stop();
     _modemServer.stop();
     _radioServer.stop();
+    _bleServer.stop();
     _chip.dispose();
     super.dispose();
   }
@@ -64,6 +69,7 @@ class _PureEsp32N16R8AppState extends State<PureEsp32N16R8App> {
         Provider<RadioWsServer>.value(value: _radioServer),
         Provider<PinTunnelServer>.value(value: _wireServer),
         Provider<ModemTunnelServer>.value(value: _modemServer),
+        Provider<BleGattServer>.value(value: _bleServer),
       ],
       child: ChangeNotifierProvider<Esp32S3Chip>.value(
         value: _chip,

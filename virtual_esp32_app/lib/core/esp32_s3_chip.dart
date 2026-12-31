@@ -196,6 +196,24 @@ class Esp32S3Chip extends ChangeNotifier {
   void Function(Map<String, dynamic> payload)? onRadioBroadcast;
   void Function(Map<String, dynamic> outputState)? onWireOutputSync;
   void Function(Map<String, dynamic> mqttPacket)? onModemMqttPublish;
+  void Function(Map<String, dynamic> payload)? onBleBroadcast;
+  int bleClientCount = 0;
+
+  DateTime _lastCloudTxAt = DateTime.fromMillisecondsSinceEpoch(0);
+  int _lastSentMask = -1;
+  int _lastSentFault = -1;
+  int _lastSentVr = -999, _lastSentVy = -999, _lastSentVb = -999;
+  double _lastSentAmps = -999.0;
+  double _lastSentPsi = -999.0;
+  double _lastSentTemp = -999.0;
+  double _lastSentLat = 0.0;
+  double _lastSentLon = 0.0;
+
+  void setBleClientCount(int count) {
+    bleClientCount = count;
+    if (count > 0 && !paired) { paired = true; _commitNvs('first_ble_pair'); }
+    notifyListeners();
+  }
 
   Esp32S3Chip() {
     for (final NtcChannelDef ch in kNtcChannels) {
@@ -668,14 +686,21 @@ class Esp32S3Chip extends ChangeNotifier {
     }
 
     _syncOutputPins();
-    latestTelemetry = _buildTelemetryPacket();
+    final bool gpsMoved = modemGpsFix &&
+        (modemLat != 0.0 || modemLon != 0.0) &&
+        ((modemLat - _lastSentLat).abs() >= 0.0001 || (modemLon - _lastSentLon).abs() >= 0.0001);
 
-    // Dual-Path Broadcast: ONLINE_4G -> Port 8083 MQTT; OFFLINE_LOCAL -> Port 8081 Direct Wi-Fi
+    latestTelemetry = _buildTelemetryPacket(includeGps: gpsMoved);
+
     if (commLinkMode == CommLinkMode.online4g) {
-      modemMqttTxCount++;
-      onModemMqttPublish?.call(latestTelemetry);
+      if (_shouldSendCloudTelemetry(latestTelemetry, forceGps: gpsMoved)) {
+        modemMqttTxCount++;
+        _markCloudTelemetrySent(latestTelemetry, sentGps: gpsMoved);
+        onModemMqttPublish?.call(latestTelemetry);
+      }
     } else {
       onRadioBroadcast?.call(latestTelemetry);
+      onBleBroadcast?.call(latestTelemetry);
     }
     onWireOutputSync?.call(buildWireOutputSnapshot());
     notifyListeners();
@@ -1027,11 +1052,47 @@ class Esp32S3Chip extends ChangeNotifier {
     notifyListeners();
   }
 
+  bool _shouldSendCloudTelemetry(Map<String, dynamic> pkt, {bool forceGps = false}) {
+    if (forceGps) return true;
+    final int mask = (pkt['m'] as int?) ?? 0;
+    final int fault = (pkt['f'] as int?) ?? 0;
+    final List<int> v = (pkt['v'] as List<int>?) ?? const <int>[0, 0, 0];
+    final double amps = ((pkt['a'] as num?) ?? 0).toDouble();
+    final double psi = ((pkt['p'] as num?) ?? 0).toDouble();
+    final List<double> t = (pkt['t'] as List<double>?) ?? const <double>[0, 0];
+    final bool changed =
+        mask != _lastSentMask ||
+        fault != _lastSentFault ||
+        (v[0] - _lastSentVr).abs() >= 5 ||
+        (v[1] - _lastSentVy).abs() >= 5 ||
+        (v[2] - _lastSentVb).abs() >= 5 ||
+        (amps - _lastSentAmps).abs() >= 0.3 ||
+        (psi - _lastSentPsi).abs() >= 2.0 ||
+        (t[0] - _lastSentTemp).abs() >= 1.0;
+    if (changed) return true;
+    return DateTime.now().difference(_lastCloudTxAt).inSeconds >= 5;
+  }
+
+  void _markCloudTelemetrySent(Map<String, dynamic> pkt, {bool sentGps = false}) {
+    _lastCloudTxAt = DateTime.now();
+    _lastSentMask = (pkt['m'] as int?) ?? 0;
+    _lastSentFault = (pkt['f'] as int?) ?? 0;
+    final List<int> v = (pkt['v'] as List<int>?) ?? const <int>[0, 0, 0];
+    _lastSentVr = v[0]; _lastSentVy = v[1]; _lastSentVb = v[2];
+    _lastSentAmps = ((pkt['a'] as num?) ?? 0).toDouble();
+    _lastSentPsi = ((pkt['p'] as num?) ?? 0).toDouble();
+    final List<double> t = (pkt['t'] as List<double>?) ?? const <double>[0, 0];
+    _lastSentTemp = t[0];
+    if (sentGps) { _lastSentLat = modemLat; _lastSentLon = modemLon; }
+  }
+
   void _dispatchTelemetry(Map<String, dynamic> pkt) {
     if (commLinkMode == CommLinkMode.online4g) {
+      _markCloudTelemetrySent(pkt, sentGps: pkt.containsKey('g'));
       onModemMqttPublish?.call(pkt);
     } else {
       onRadioBroadcast?.call(pkt);
+      onBleBroadcast?.call(pkt);
     }
     onWireOutputSync?.call(buildWireOutputSnapshot());
   }
@@ -1043,7 +1104,7 @@ class Esp32S3Chip extends ChangeNotifier {
   }
 
   Map<String, dynamic> _buildTelemetryPacket({
-    String? cmd, String? fault, String? body, String? incidentId,
+    String? cmd, String? fault, String? body, String? incidentId, bool includeGps = false,
   }) {
     final String effectiveVoltageFault =
         (voltageFaultType == 'OVERLOAD' || voltageFaultType == 'DRY_RUN')
@@ -1125,7 +1186,7 @@ class Esp32S3Chip extends ChangeNotifier {
       'r': activeRssi,
     };
 
-    if (modemGpsFix && (modemLat != 0.0 || modemLon != 0.0)) {
+    if (includeGps && modemGpsFix && (modemLat != 0.0 || modemLon != 0.0)) {
       packet['g'] = <double>[
         double.parse(modemLat.toStringAsFixed(5)),
         double.parse(modemLon.toStringAsFixed(5)),
