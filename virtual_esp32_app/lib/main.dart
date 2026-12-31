@@ -47,7 +47,11 @@ class _PureEsp32N16R8AppState extends State<PureEsp32N16R8App> {
         _wireServer.start();
         _modemServer.start();
         _radioServer.start();
-        _bleServer.start();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          Future<void>.delayed(const Duration(milliseconds: 900), () {
+            if (mounted) _bleServer.start();
+          });
+        });
       }
     });
   }
