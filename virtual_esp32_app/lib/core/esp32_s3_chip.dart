@@ -146,6 +146,8 @@ class Esp32S3Chip extends ChangeNotifier {
   bool semiAlarmAcked = false;
   bool _prevSupplyHealthy = false;
   String _lastTripKey = '';
+  String _lastCriticalTripKey = '';
+  String _lastSemiTripKey = '';
   int _incidentCounter = 1;
   final List<String> executedSeqIds = <String>[];
 
@@ -202,6 +204,8 @@ class Esp32S3Chip extends ChangeNotifier {
   DateTime _lastCloudTxAt = DateTime.fromMillisecondsSinceEpoch(0);
   int _lastSentMask = -1;
   int _lastSentFault = -1;
+  int _lastSentAck = -1;
+  String _lastSentSb = '';
   int _lastSentVr = -999, _lastSentVy = -999, _lastSentVb = -999;
   double _lastSentAmps = -999.0;
   double _lastSentPsi = -999.0;
@@ -502,6 +506,19 @@ class Esp32S3Chip extends ChangeNotifier {
         'THERMAL OVERHEAT TRIP',
         '${hottestId.toUpperCase()} reached ${hottestC.toStringAsFixed(1)}C (>=${adminThermalCriticalC.toInt()}C)',
       );
+    } else if (overheatTripped && hottestC < (adminThermalWarnC - 5.0)) {
+      overheatTripped = false;
+      overheatComponent = '';
+    }
+    final bool anyPhysicalCritical =
+        (!adminMaintenanceMode && (lidScrewTampered || meshTampered || !cableIntact)) ||
+        overheatTripped;
+    if (!anyPhysicalCritical && !emergencyActive && (safetyLock || _lastCriticalTripKey.isNotEmpty || criticalAlarmAcked)) {
+      safetyLock = false;
+      criticalAlarmAcked = false;
+      criticalIncidentId = '';
+      _lastCriticalTripKey = '';
+      _commitNvs('critical_cleared');
     }
     _syncOutputPins();
   }
@@ -561,6 +578,7 @@ class Esp32S3Chip extends ChangeNotifier {
         estopUnlockEpochMs = 0;
         _commitNvs('estop_expired');
         _emitInfoNotification('E-Stop 5-min lock expired; controls unlocked');
+        _emitNow();
       } else {
         emergencyTimer = (remMs / 1000).ceil();
       }
@@ -708,14 +726,28 @@ class Esp32S3Chip extends ChangeNotifier {
 
   void _stepSchedulesAndAuto(bool supplyOk) {
     final DateTime now = chipNow;
+    if (supplyOk &&
+        pressureTripType == 'NORMAL' &&
+        voltageFaultType != 'OVERLOAD' &&
+        voltageFaultType != 'DRY_RUN' &&
+        (_lastSemiTripKey.isNotEmpty || semiAlarmAcked)) {
+      _lastSemiTripKey = '';
+      semiIncidentId = '';
+      semiAlarmAcked = false;
+      _commitNvs('semi_cleared');
+    }
+
     final int dayKey = now.year * 1000 + now.month * 32 + now.day;
     if (_dailyTrackedDay != dayKey) {
       _dailyTrackedDay = dayKey;
       dailyMissedSecToday = 0;
       dailyRunSecToday = 0;
+      if (dailyWindowEnabled && motorScheduleTotalSec > 0) {
+        motorScheduleRemainingSec = motorScheduleTotalSec;
+      }
     }
 
-    // 1. Daily Window Check (Cancels overlapping Motor Schedule)
+    // 1. Daily Window Check (Runs within window up to daily duration quota)
     if (dailyWindowEnabled) {
       final int nowMin = now.hour * 60 + now.minute;
       final bool inBaseWindow = dailyStartMin < dailyEndMin
@@ -728,20 +760,24 @@ class Esp32S3Chip extends ChangeNotifier {
           !inBaseWindow &&
           (nowMin >= dailyEndMin && nowMin < extendedEndMin);
       final bool shouldRunDaily = inBaseWindow || inExtendedWindow;
+      final bool quotaDone = motorScheduleTotalSec > 0 && motorScheduleRemainingSec <= 0;
 
-      if (shouldRunDaily) {
-        if (motorScheduleActive) {
-          motorScheduleActive = false;
-          motorScheduleRemainingSec = 0;
-          addLog(LogCategory.schedule, 'warn', 'Motor Schedule cancelled (Daily Window priority)');
+      if (quotaDone) {
+        if (isMotorRunning && runSource == MotorRunSource.dailyWindow) {
+          stopMotor(reason: 'DAILY_QUOTA_COMPLETE');
+          _emitInfoNotification('Daily Window run quota completed');
         }
+      } else if (shouldRunDaily) {
         if (!supplyOk) {
           if (inBaseWindow && dailyMissedSecToday < 12 * 3600) dailyMissedSecToday++;
         } else if (stabilityCountdown == 0 && !safetyLock && !emergencyActive && !autoRestartBlocked) {
           if (!isMotorRunning) {
             tryStartMotor(source: MotorRunSource.dailyWindow);
-          } else {
+          } else if (runSource == MotorRunSource.dailyWindow) {
             dailyRunSecToday++;
+            if (motorScheduleRemainingSec > 0) {
+              motorScheduleRemainingSec--;
+            }
           }
         }
       } else if (isMotorRunning && runSource == MotorRunSource.dailyWindow) {
@@ -754,10 +790,13 @@ class Esp32S3Chip extends ChangeNotifier {
     if (motorScheduleActive) {
       if (motorScheduleRemainingSec <= 0) {
         motorScheduleActive = false;
+        motorScheduleTotalSec = 0;
         if (isMotorRunning && runSource == MotorRunSource.motorSchedule) {
           stopMotor(reason: 'SCHEDULE_COMPLETE');
         }
+        _commitNvs('schedule_complete');
         _emitInfoNotification('Motor Schedule completed');
+        _emitNow();
       } else if (supplyOk && stabilityCountdown == 0 && !safetyLock && !emergencyActive && !autoRestartBlocked) {
         if (!isMotorRunning) {
           tryStartMotor(source: MotorRunSource.motorSchedule);
@@ -803,6 +842,9 @@ class Esp32S3Chip extends ChangeNotifier {
     pressureTripType = 'NORMAL';
     voltageFaultType = 'NORMAL';
     voltageWarningText = '';
+    semiIncidentId = '';
+    semiAlarmAcked = false;
+    _lastSemiTripKey = '';
     bypassRemainingSec = pressureProtectionEnabled ? (bypassMinutes * 60) : 0;
     _syncOutputPins();
     addLog(LogCategory.safety, 'ok', 'GPIO21 RELAY HIGH (${source.name}) | bypass=${bypassRemainingSec}s');
@@ -821,14 +863,16 @@ class Esp32S3Chip extends ChangeNotifier {
   }
 
   void triggerEmergencyStop({String source = 'E_STOP'}) {
-    stopMotor(reason: source);
+    final int estopSec = adminEstopCooldownSec > 0 ? adminEstopCooldownSec : 300;
+    emergencyActive = true;
+    emergencyTimer = estopSec;
+    estopUnlockEpochMs = DateTime.now().millisecondsSinceEpoch + (estopSec * 1000);
     motorScheduleActive = false;
     motorScheduleRemainingSec = 0;
-    emergencyActive = true;
-    emergencyTimer = adminEstopCooldownSec;
-    estopUnlockEpochMs = DateTime.now().millisecondsSinceEpoch + (adminEstopCooldownSec * 1000);
+    motorScheduleTotalSec = 0;
+    stopMotor(reason: source);
     _commitNvs('estop_latch');
-    addLog(LogCategory.safety, 'error', 'E-STOP latched ($source, ${adminEstopCooldownSec}s NVS lock)');
+    addLog(LogCategory.safety, 'error', 'E-STOP latched ($source, ${estopSec}s NVS lock)');
     _emitNow();
   }
 
@@ -856,6 +900,8 @@ class Esp32S3Chip extends ChangeNotifier {
     semiIncidentId = '';
     semiAlarmAcked = false;
     _lastTripKey = '';
+    _lastCriticalTripKey = '';
+    _lastSemiTripKey = '';
     _commitNvs('fault_repair');
     _syncOutputPins();
     addLog(LogCategory.safety, 'ok', 'Physical faults cleared & Safety Lock reset');
@@ -883,7 +929,12 @@ class Esp32S3Chip extends ChangeNotifier {
       return;
     }
 
-    if (emergencyActive && action != 'ACK_CRITICAL' && action != 'ACK_SEMI_CRITICAL') {
+    if (emergencyActive &&
+        action != 'ACK_CRITICAL' &&
+        action != 'ACK_SEMI_CRITICAL' &&
+        action != 'REQUEST_LIVE_STATE' &&
+        action != 'SYNC_TIME' &&
+        action != 'GET_LOCATION') {
       addLog(LogCategory.safety, 'warn', 'CMD $action blocked: E-Stop active (${emergencyTimer}s)');
       return;
     }
@@ -966,39 +1017,41 @@ class Esp32S3Chip extends ChangeNotifier {
       }
 
       if (mode == 'DAILY_WINDOW' || (wStart != '00:00' && wEnd != '23:59')) {
+        if (autoMode) autoMode = false;
         dailyWindowEnabled = true;
+        motorScheduleActive = false;
+        autoRestartBlocked = false;
         dailyStartMin = parseHHMM(wStart, dailyStartMin);
         dailyEndMin = parseHHMM(wEnd, dailyEndMin);
-        if (durMin > 0) {
-          motorScheduleActive = true;
-          motorScheduleTotalSec = durMin * 60;
-          motorScheduleRemainingSec = durMin * 60;
-        }
+        motorScheduleTotalSec = durMin > 0 ? durMin * 60 : 0;
+        motorScheduleRemainingSec = durMin > 0 ? durMin * 60 : 0;
+        dailyRunSecToday = 0;
         addLog(LogCategory.schedule, 'ok', 'Daily Window set: $wStart-$wEnd (${durMin}m)');
       } else if (durMin > 0) {
+        if (autoMode) autoMode = false;
         dailyWindowEnabled = false;
         motorScheduleActive = true;
+        autoRestartBlocked = false;
         motorScheduleTotalSec = durMin * 60;
         motorScheduleRemainingSec = durMin * 60;
         addLog(LogCategory.schedule, 'ok', 'Motor Schedule set: ${durMin}m (Grid-fail pause active)');
       }
       _commitNvs('daily_window');
-      _emitNow();
     } else if (action == 'CANCEL_SCHEDULE') {
       motorScheduleActive = false;
       motorScheduleRemainingSec = 0;
+      motorScheduleTotalSec = 0;
       dailyWindowEnabled = false;
+      dailyRunSecToday = 0;
       if (isMotorRunning && (runSource == MotorRunSource.motorSchedule || runSource == MotorRunSource.dailyWindow)) {
         stopMotor(reason: 'SCHEDULE_CANCEL');
       }
       _commitNvs('daily_window');
       addLog(LogCategory.schedule, 'ok', 'Schedule cancelled by user');
-      _emitNow();
     } else if (action == 'SYNC_TIME' && (msg['unix_time'] is num || msg['epoch_sec'] is num)) {
       final int targetSec = ((msg['unix_time'] ?? msg['epoch_sec']) as num).toInt();
       _clockOffsetSec = targetSec - (DateTime.now().millisecondsSinceEpoch ~/ 1000);
       addLog(LogCategory.schedule, 'ok', 'RTC clock synced (offset=${_clockOffsetSec}s)');
-      _emitNow();
     } else if (action == 'SET_PRESSURE_CONFIG' || action == 'SET_PRESSURE_LIMITS') {
       bool changed = false;
       if (msg['enabled'] is bool && msg['enabled'] != pressureProtectionEnabled) {
@@ -1033,16 +1086,17 @@ class Esp32S3Chip extends ChangeNotifier {
       final String ackInc = msg['incident_id']?.toString() ?? '';
       criticalAlarmAcked = true;
       addLog(LogCategory.safety, 'ok', 'Critical siren ACKed [id=$ackInc] (Safety Lock stays latched)');
+      _commitNvs('ack_critical');
     } else if (action == 'ACK_SEMI_CRITICAL') {
       final String ackInc = msg['incident_id']?.toString() ?? '';
       semiAlarmAcked = true;
-      addLog(LogCategory.safety, 'ok', 'Semi-critical ACKed [id=$ackInc]');
       autoRestartBlocked = false;
       pressureTripType = 'NORMAL';
       if (voltageFaultType == 'OVERLOAD' || voltageFaultType == 'DRY_RUN') {
         voltageFaultType = 'NORMAL'; voltageWarningText = '';
       }
-      addLog(LogCategory.safety, 'ok', 'Semi-critical alarm ACKed');
+      addLog(LogCategory.safety, 'ok', 'Semi-critical ACKed [id=$ackInc]');
+      _commitNvs('ack_semi');
     } else if (action == 'GET_LOCATION') {
       final Map<String, dynamic> gpsPkt = <String, dynamic>{
         'id': 'NX8842',
@@ -1067,19 +1121,18 @@ class Esp32S3Chip extends ChangeNotifier {
 
   void _tripCritical(String title, String body) {
     if (isMotorRunning) {
-      stopMotor(reason: 'CRITICAL_ALARM');
+      stopMotor(reason: title);
     }
-    stopMotor(reason: title);
     safetyLock = true;
     autoRestartBlocked = true;
     _syncOutputPins();
     final String key = 'C:$title';
-    if (_lastTripKey == key && criticalIncidentId.isNotEmpty && !criticalAlarmAcked) return;
+    if (_lastCriticalTripKey == key && criticalIncidentId.isNotEmpty) return;
+    _lastCriticalTripKey = key;
     _lastTripKey = key;
-    if (criticalIncidentId.isEmpty || criticalAlarmAcked) {
-      criticalIncidentId = 'crit_${DateTime.now().millisecondsSinceEpoch}_${_incidentCounter++}';
-      criticalAlarmAcked = false;
-    }
+    criticalIncidentId = 'crit_${DateTime.now().millisecondsSinceEpoch}_${_incidentCounter++}';
+    criticalAlarmAcked = false;
+    _commitNvs('critical_trip');
     addLog(LogCategory.safety, 'error', 'CRITICAL: $title -> $body');
     final Map<String, dynamic> pkt = _buildTelemetryPacket(
       cmd: 'CRITICAL_ALARM', fault: title, body: body, incidentId: criticalIncidentId,
@@ -1091,15 +1144,15 @@ class Esp32S3Chip extends ChangeNotifier {
 
   void _tripSemiCritical(String title, String body) {
     if (isMotorRunning) {
-      stopMotor(reason: 'SEMI_CRITICAL_ALARM');
+      stopMotor(reason: title);
     }
     final String key = 'S:$title';
-    if (_lastTripKey == key && semiIncidentId.isNotEmpty && !semiAlarmAcked) return;
+    if (_lastSemiTripKey == key && semiIncidentId.isNotEmpty) return;
+    _lastSemiTripKey = key;
     _lastTripKey = key;
-    if (semiIncidentId.isEmpty || semiAlarmAcked) {
-      semiIncidentId = 'semi_${DateTime.now().millisecondsSinceEpoch}_${_incidentCounter++}';
-      semiAlarmAcked = false;
-    }
+    semiIncidentId = 'semi_${DateTime.now().millisecondsSinceEpoch}_${_incidentCounter++}';
+    semiAlarmAcked = false;
+    _commitNvs('semi_trip');
     addLog(LogCategory.safety, 'warn', 'SEMI-CRITICAL: $title -> $body');
     final Map<String, dynamic> pkt = _buildTelemetryPacket(
       cmd: 'SEMI_CRITICAL_ALARM', fault: title, body: body, incidentId: semiIncidentId,
@@ -1113,6 +1166,8 @@ class Esp32S3Chip extends ChangeNotifier {
     if (forceGps) return true;
     final int mask = (pkt['m'] as int?) ?? 0;
     final int fault = (pkt['f'] as int?) ?? 0;
+    final int ack = (pkt['ack'] as int?) ?? 0;
+    final String sb = (pkt['sb'] ?? '').toString();
     final List<int> v = (pkt['v'] as List<int>?) ?? const <int>[0, 0, 0];
     final double amps = ((pkt['a'] as num?) ?? 0).toDouble();
     final double psi = ((pkt['p'] as num?) ?? 0).toDouble();
@@ -1120,6 +1175,8 @@ class Esp32S3Chip extends ChangeNotifier {
     final bool changed =
         mask != _lastSentMask ||
         fault != _lastSentFault ||
+        ack != _lastSentAck ||
+        sb != _lastSentSb ||
         (v[0] - _lastSentVr).abs() >= 5 ||
         (v[1] - _lastSentVy).abs() >= 5 ||
         (v[2] - _lastSentVb).abs() >= 5 ||
@@ -1134,6 +1191,8 @@ class Esp32S3Chip extends ChangeNotifier {
     _lastCloudTxAt = DateTime.now();
     _lastSentMask = (pkt['m'] as int?) ?? 0;
     _lastSentFault = (pkt['f'] as int?) ?? 0;
+    _lastSentAck = (pkt['ack'] as int?) ?? 0;
+    _lastSentSb = (pkt['sb'] ?? '').toString();
     final List<int> v = (pkt['v'] as List<int>?) ?? const <int>[0, 0, 0];
     _lastSentVr = v[0]; _lastSentVy = v[1]; _lastSentVb = v[2];
     _lastSentAmps = ((pkt['a'] as num?) ?? 0).toDouble();
@@ -1187,7 +1246,7 @@ class Esp32S3Chip extends ChangeNotifier {
       faultCode = 11;
     } else if (isGridOff) {
       faultCode = 1;
-    } else if (isMotorRunning) {
+    } else {
       if (fuseRBlown) {
         faultCode = 2;
       } else if (fuseYBlown) {
@@ -1259,10 +1318,56 @@ class Esp32S3Chip extends ChangeNotifier {
         double.parse(modemLon.toStringAsFixed(5)),
       ];
     }
+    final List<String> lockReasons = <String>[];
+    if (emergencyActive) {
+      final int mins = emergencyTimer ~/ 60;
+      final int secs = emergencyTimer % 60;
+      lockReasons.add('Emergency Stop (${mins}m ${secs.toString().padLeft(2, '0')}s)');
+    }
+    if (lidScrewTampered || meshTampered || motherboardTampered) {
+      lockReasons.add('Motherboard / Box Tamper');
+    }
+    if (!cableIntact) lockReasons.add('Submersible Cable Cut');
+    if (overheatTripped) lockReasons.add('Thermal Overheat (${maxPanelTemp.toStringAsFixed(0)}C)');
+    if (!isolator) lockReasons.add('Isolator Switch OFF');
+    if (fuseRBlown) lockReasons.add('R-Phase Fuse Blown');
+    if (fuseYBlown) lockReasons.add('Y-Phase Fuse Blown');
+    if (fuseBBlown) lockReasons.add('B-Phase Fuse Blown');
+    if (latestZmpt.reverseSequence) lockReasons.add('Reverse Phase Sequence');
+    if (isGridOff) {
+      lockReasons.add('Grid Supply OFF');
+    } else if (effectiveVoltageFault == 'OVERLOAD') {
+      lockReasons.add('Motor Overload Trip');
+    } else if (effectiveVoltageFault == 'DRY_RUN') {
+      lockReasons.add('Dry Run Trip');
+    } else if (effectiveVoltageFault == 'UNDER_VOLT') {
+      lockReasons.add('Under Voltage Fault');
+    } else if (effectiveVoltageFault == 'OVER_VOLT') {
+      lockReasons.add('Over Voltage Fault');
+    } else if (effectiveVoltageFault == 'PHASE_FAIL') {
+      lockReasons.add('Phase Failure');
+    } else if (effectiveVoltageFault == 'UNBALANCE') {
+      lockReasons.add('Voltage Unbalance');
+    }
+    if (pressureTripType == 'HIGH_PRESSURE') lockReasons.add('High Water Pressure');
+    if (pressureTripType == 'LOW_PRESSURE') lockReasons.add('Low Water Pressure');
+
+    packet['ack'] = (criticalAlarmAcked ? 1 : 0) | (semiAlarmAcked ? 2 : 0);
+    packet['et'] = emergencyActive ? emergencyTimer : 0;
+    if (lockReasons.isNotEmpty) {
+      packet['sb'] = lockReasons.join(', ');
+    }
+    if (criticalIncidentId.isNotEmpty) packet['cid'] = criticalIncidentId;
+    if (semiIncidentId.isNotEmpty) packet['sid'] = semiIncidentId;
     if (motorScheduleActive || dailyWindowEnabled) {
       packet['s'] = <int>[motorScheduleRemainingSec, motorScheduleTotalSec ~/ 60];
     }
+    if (dailyWindowEnabled) {
+      packet['dw'] = <int>[dailyStartMin, dailyEndMin];
+    }
     if (cmd != null) packet['cmd'] = cmd;
+    if (fault != null && fault.isNotEmpty) packet['fault'] = fault;
+    if (body != null && body.isNotEmpty) packet['body'] = body;
     if (incidentId != null && incidentId.isNotEmpty) {
       packet['incident_id'] = incidentId;
     }
@@ -1281,6 +1386,8 @@ class Esp32S3Chip extends ChangeNotifier {
     voltageFaultType = 'NORMAL';
     voltageWarningText = '';
     _lastTripKey = '';
+    if (!criticalAlarmAcked) _lastCriticalTripKey = '';
+    if (!semiAlarmAcked) _lastSemiTripKey = '';
     executedSeqIds.clear();
     lastBootReason = 'SW_CPU_RESET';
     _restoreEstopFromNvs();
@@ -1405,6 +1512,18 @@ class Esp32S3Chip extends ChangeNotifier {
       activePartition = d['active_partition']?.toString() ?? activePartition;
       otaStatus = d['ota_status']?.toString() ?? otaStatus;
       estopUnlockEpochMs = _asInt(d['estop_unlock_epoch_ms'], 0);
+      motorScheduleActive = _asBool(d['motor_schedule_active'], false);
+      motorScheduleTotalSec = _asInt(d['motor_schedule_total_sec'], 0);
+      motorScheduleRemainingSec = _asInt(d['motor_schedule_remaining_sec'], 0);
+      dailyWindowEnabled = _asBool(d['daily_window_enabled'], false);
+      dailyStartMin = _asInt(d['daily_start_min'], dailyStartMin);
+      dailyEndMin = _asInt(d['daily_end_min'], dailyEndMin);
+      criticalAlarmAcked = _asBool(d['critical_alarm_acked'], false);
+      semiAlarmAcked = _asBool(d['semi_alarm_acked'], false);
+      criticalIncidentId = d['critical_incident_id']?.toString() ?? '';
+      semiIncidentId = d['semi_incident_id']?.toString() ?? '';
+      _lastCriticalTripKey = d['last_critical_trip_key']?.toString() ?? '';
+      _lastSemiTripKey = d['last_semi_trip_key']?.toString() ?? '';
       nvsWriteCount = _asInt(d['nvs_write_count'], 0);
     } catch (_) {}
   }
@@ -1417,6 +1536,18 @@ class Esp32S3Chip extends ChangeNotifier {
       'admin_over_volt_ll': adminOverVoltLL,
       'admin_thermal_crit_c': adminThermalCriticalC,
       'estop_unlock_epoch_ms': estopUnlockEpochMs,
+      'motor_schedule_active': motorScheduleActive,
+      'motor_schedule_total_sec': motorScheduleTotalSec,
+      'motor_schedule_remaining_sec': motorScheduleRemainingSec,
+      'daily_window_enabled': dailyWindowEnabled,
+      'daily_start_min': dailyStartMin,
+      'daily_end_min': dailyEndMin,
+      'critical_alarm_acked': criticalAlarmAcked,
+      'semi_alarm_acked': semiAlarmAcked,
+      'critical_incident_id': criticalIncidentId,
+      'semi_incident_id': semiIncidentId,
+      'last_critical_trip_key': _lastCriticalTripKey,
+      'last_semi_trip_key': _lastSemiTripKey,
       'nvs_write_count': nvsWriteCount,
     }));
     addLog(LogCategory.nvs, 'ok', 'NVS write #$nvsWriteCount ($reason)');
