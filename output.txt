@@ -1,223 +1,107 @@
-=== 1. FUSE & MOTOR FAULT LOGIC (600-690) ===
-    _evaluateImmediateSafety();
-    _evaluateThermalRateOfRise();
-
-    // 25-Second Mandatory Grid/Isolator/Fuse Stability Check
-    final bool supplyOk = isSupplyHealthy;
-    if (!supplyOk) {
-      if (_prevSupplyHealthy) {
-        _emitInfoNotification('Grid/Supply fault detected — stability guard armed (${adminStabilityDurationSec}s)');
-      }
-      stabilityCountdown = adminStabilityDurationSec;
-      if (isMotorRunning) {
-        String reason;
-        if (!isolator) {
-          reason = 'ISOLATOR_TRIP';
-        } else if (!fuseR && !fuseY && !fuseB && latestZmpt.vrLn < 30 && latestZmpt.vyLn < 30 && latestZmpt.vbLn < 30) {
-          reason = 'GRID_OUTAGE';
-        } else if (fuseR && latestZmpt.vrLn < 30) {
-          reason = 'FUSE_R_BREAK';
-        } else if (fuseY && latestZmpt.vyLn < 30) {
-          reason = 'FUSE_Y_BREAK';
-        } else if (fuseB && latestZmpt.vbLn < 30) {
-          reason = 'FUSE_B_BREAK';
-        } else if (!allFusesHealthy) {
-          reason = 'SINGLE_PHASING';
-        } else if (latestZmpt.reverseSequence) {
-          reason = 'REVERSE_SEQUENCE';
-        } else {
-          reason = latestZmpt.voltageFaultType;
-        }
-        stopMotor(reason: reason);
-        _tripSemiCritical(
-          reason,
-          latestZmpt.voltageWarningText.isNotEmpty ? latestZmpt.voltageWarningText : 'Supply interrupted ($reason)',
-        );
-      }
-    } else {
-      if (!_prevSupplyHealthy) {
-        stabilityCountdown = adminStabilityDurationSec;
-        _emitInfoNotification('Supply restored — ${adminStabilityDurationSec}s stability check started');
-      }
-      if (stabilityCountdown > 0) {
-        stabilityCountdown--;
-        if (stabilityCountdown == 0) {
-          _emitInfoNotification('25s grid stability verified — controls ready');
-        }
-      }
-    }
-    _prevSupplyHealthy = supplyOk;
-
-    // Schedule & Auto-Mode Execution (ONLY after 25s stability passes & no locks)
-    _stepSchedulesAndAuto(supplyOk);
-
-    // Running Motor Protection Checks
-    if (isMotorRunning) {
-      totalRunSeconds++;
-      final double avgLL = (latestZmpt.vrLL + latestZmpt.vyLL + latestZmpt.vbLL) / 3.0;
-      final double kw = (kSqrt3 * avgLL * currentAmps * 0.94) / 1000.0;
-      totalKwh += kw / 3600.0;
-
-      if (currentAmps > adminOverloadAmps) {
-        autoRestartBlocked = true;
-        voltageFaultType = 'OVERLOAD';
-        voltageWarningText = 'OVERLOAD TRIP (${currentAmps.toStringAsFixed(1)}A > ${adminOverloadAmps}A)';
-        stopMotor(reason: 'OVERLOAD');
-        _tripSemiCritical('OVERLOAD TRIP', voltageWarningText);
-      } else if (currentAmps < adminDryRunAmps) {
-        autoRestartBlocked = true;
-        voltageFaultType = 'DRY_RUN';
-        voltageWarningText = 'DRY RUN TRIP (${currentAmps.toStringAsFixed(1)}A < ${adminDryRunAmps}A)';
-        stopMotor(reason: 'DRY_RUN');
-        _tripSemiCritical('DRY RUN TRIP', voltageWarningText);
-      } else if (pressureProtectionEnabled) {
-        if (pressurePsi > maxPsi) {
-          autoRestartBlocked = true;
-          pressureTripType = 'HIGH_PRESSURE';
-          stopMotor(reason: 'HIGH_PRESSURE');
-          _tripSemiCritical('HIGH PRESSURE TRIP', '${pressurePsi.toStringAsFixed(1)} PSI > $maxPsi PSI');
-        } else if (bypassRemainingSec > 0) {
-          bypassRemainingSec--;
-        } else if (pressurePsi <= minPsi) {
-          autoRestartBlocked = true;
-          pressureTripType = 'LOW_PRESSURE';
-          stopMotor(reason: 'LOW_PRESSURE');
-          _tripSemiCritical('LOW PRESSURE TRIP', '${pressurePsi.toStringAsFixed(1)} PSI <= $minPsi PSI');
-        }
-      }
-    }
-
-    _syncOutputPins();
-    final bool gpsMoved = modemGpsFix &&
-        (modemLat != 0.0 || modemLon != 0.0) &&
-=== 2. FAULT CODE & PACKET (1150-1240) ===
-  void _emitNow() {
-    latestTelemetry = _buildTelemetryPacket();
-    _dispatchTelemetry(latestTelemetry);
-    notifyListeners();
-  }
-
-  Map<String, dynamic> _buildTelemetryPacket({
-    String? cmd, String? fault, String? body, String? incidentId, bool includeGps = false,
-  }) {
-    final String effectiveVoltageFault =
-        (voltageFaultType == 'OVERLOAD' || voltageFaultType == 'DRY_RUN')
-            ? voltageFaultType
-            : latestZmpt.voltageFaultType;
-
-    // Priority Fault Code (0-17) — Exact mirror of NexMotor App & Backend
-    int faultCode = 0;
-    if (emergencyActive) {
-      faultCode = 14;
-    } else if (overheatTripped) {
-      faultCode = 13;
-    } else if (!cableIntact) {
-      faultCode = 12;
-    } else if (motherboardTampered || lidScrewTampered || meshTampered) {
-      faultCode = 11;
-    } else if (!fuseR) {
-      faultCode = 2;
-    } else if (!fuseY) {
-      faultCode = 3;
-    } else if (!fuseB) {
-      faultCode = 4;
-    } else if (latestZmpt.reverseSequence) {
-      faultCode = 6;
-    } else if (effectiveVoltageFault == 'OVERLOAD') {
-      faultCode = 7;
-    } else if (effectiveVoltageFault == 'DRY_RUN') {
-      faultCode = 8;
-    } else if (pressureTripType == 'HIGH_PRESSURE') {
-      faultCode = 9;
-    } else if (pressureTripType == 'LOW_PRESSURE') {
-      faultCode = 10;
-    } else if (effectiveVoltageFault == 'GRID_OUTAGE') {
-      faultCode = 1;
-    } else if (effectiveVoltageFault == 'PHASE_FAIL') {
-      faultCode = 5;
-    } else if (effectiveVoltageFault == 'UNDER_VOLT') {
-      faultCode = 15;
-    } else if (effectiveVoltageFault == 'OVER_VOLT') {
-      faultCode = 16;
-    } else if (effectiveVoltageFault == 'UNBALANCE') {
-      faultCode = 17;
-    }
-
-    // 12-bit Bitmask 'm' — Exact mirror of CompactProtocolV3
-    int mask = 0;
-    if (isMotorRunning) mask |= (1 << 0);
-    if (autoMode) mask |= (1 << 1);
-    if (latestZmpt.isGridHealthy) mask |= (1 << 2);
-    if (safetyLock || faultCode != 0 || !isolator) mask |= (1 << 3);
-    if (emergencyActive) mask |= (1 << 4);
-    if (motherboardTampered || lidScrewTampered || meshTampered) mask |= (1 << 5);
-    if (!cableIntact) mask |= (1 << 6);
-    if (motorScheduleActive || dailyWindowEnabled) mask |= (1 << 7);
-    if (!isolator) mask |= (1 << 8);
-    if (latestZmpt.reverseSequence) mask |= (1 << 9);
-    if (overheatTripped) mask |= (1 << 10);
-
-    final int activeRssi =
-        commLinkMode == CommLinkMode.online4g ? modemRssiDbm : wifiRssi;
-
-    final Map<String, dynamic> packet = <String, dynamic>{
-      'id': 'NX8842',
-      'seq': ++_txSeq,
-      'm': mask,
-      'v': <int>[
-        latestZmpt.vrLL.round(),
-        latestZmpt.vyLL.round(),
-        latestZmpt.vbLL.round(),
-      ],
-      'a': double.parse(currentAmps.toStringAsFixed(1)),
-      'p': double.parse(pressurePsi.toStringAsFixed(1)),
-      't': <double>[
-        double.parse(maxPanelTemp.toStringAsFixed(1)),
-        double.parse(maxThermalRiseRateCPerMin.toStringAsFixed(1)),
-      ],
-      'f': faultCode,
-      'c': stabilityCountdown,
-      'r': activeRssi,
-      'b': batteryPercent,
-      'bv': double.parse(batteryVoltage.toStringAsFixed(2)),
-      'schedule_active': motorScheduleActive || dailyWindowEnabled,
-      'schedule_remaining_seconds': motorScheduleRemainingSec,
-=== 3. BLE SEND (85-130) ===
-      });
-
-      await BlePeripheral.startAdvertising(
-        services: <String>[serviceUuid],
-        localName: 'NexMotor-NX8842',
-      );
-      _running = true;
-      chip.onBleBroadcast = broadcast;
-      chip.addLog(LogCategory.radio, 'ok', 'BLE GATT Server advertising: NexMotor-NX8842 (A001)');
-    } catch (e) {
-      chip.addLog(LogCategory.radio, 'error', 'BLE start failed: $e');
-    }
-  }
-
-  void broadcast(Map<String, dynamic> payload) {
-    if (!_running || _connectedDevices.isEmpty) return;
-    final Uint8List bytes = Uint8List.fromList(utf8.encode(jsonEncode(payload)));
-    for (final String devId in _connectedDevices.toList()) {
-      try {
-        BlePeripheral.updateCharacteristic(
-          characteristicId: txNotifyUuid,
-          value: bytes,
-          deviceId: devId,
-        );
-      } catch (_) {}
-    }
-  }
-
-  Future<void> stop() async {
-    chip.onBleBroadcast = null;
-    _connectedDevices.clear();
-    chip.setBleClientCount(0);
-    if (_running) {
-      try { await BlePeripheral.stopAdvertising(); } catch (_) {}
-      _running = false;
-    }
-  }
-}
+=== 1. CLOCK OFFSET & TIME SYNC ===
+101-  int dailyEndMin = 480;   // 08:00
+102-  bool dailyExtendEnabled = false;
+103-  int dailyMissedSecToday = 0;
+104-  int dailyRunSecToday = 0;
+105-  int _dailyTrackedDay = -1;
+106:  int _clockOffsetSec = 0;
+107-
+108-  // ==================== RAW HARDWARE PIN REGISTERS ====================
+109-  final Map<int, int> adcRegisters = <int, int>{
+110-    1: kAdcMid, 2: kAdcMid, 3: kAdcMid, 4: 0, 5: 0,
+111-    6: tempCToNtcAdc(32.0), 7: battVoltageToAdc(3.32),
+--
+255-    _disposed = true;
+256-    _tickTimer?.cancel();
+257-    super.dispose();
+258-  }
+259-
+260:  DateTime get chipNow => DateTime.now().add(Duration(seconds: _clockOffsetSec));
+261-  bool get screw1 => gpioInputRegisters[8] ?? true;
+262-  bool get screw2 => gpioInputRegisters[9] ?? true;
+263-  bool get screw3 => gpioInputRegisters[10] ?? true;
+264-  bool get screw4 => gpioInputRegisters[11] ?? true;
+265-  bool get meshIntact => gpioInputRegisters[12] ?? true;
+--
+948-      }
+949-      _commitNvs('daily_window');
+950-    } else if (action == 'SET_WINDOW_SCHEDULE') {
+951-      if (msg['unix_time'] is num) {
+952-        final int targetSec = (msg['unix_time'] as num).toInt();
+953:        _clockOffsetSec = targetSec - (DateTime.now().millisecondsSinceEpoch ~/ 1000);
+954-      }
+955-      final String mode = (msg['mode'] ?? '').toString().toUpperCase();
+956-      final String wStart = (msg['window_start'] ?? '00:00').toString();
+957-      final String wEnd = (msg['window_end'] ?? '23:59').toString();
+958-      final int durMin = (msg['duration_minutes'] is num) ? (msg['duration_minutes'] as num).toInt() : 0;
+--
+992-        stopMotor(reason: 'SCHEDULE_CANCEL');
+993-      }
+994-      _commitNvs('daily_window');
+995-      addLog(LogCategory.schedule, 'ok', 'Schedule cancelled by user');
+996-      _emitNow();
+997:    } else if (action == 'SYNC_TIME' && (msg['unix_time'] is num || msg['epoch_sec'] is num)) {
+998-      final int targetSec = ((msg['unix_time'] ?? msg['epoch_sec']) as num).toInt();
+999:      _clockOffsetSec = targetSec - (DateTime.now().millisecondsSinceEpoch ~/ 1000);
+1000:      addLog(LogCategory.schedule, 'ok', 'RTC clock synced (offset=${_clockOffsetSec}s)');
+1001-    } else if (action == 'SET_PRESSURE_CONFIG' || action == 'SET_PRESSURE_LIMITS') {
+1002-      bool changed = false;
+1003-      if (msg['enabled'] is bool && msg['enabled'] != pressureProtectionEnabled) {
+1004-        pressureProtectionEnabled = msg['enabled'] == true; changed = true;
+1005-      }
+=== 2. CRITICAL FAULT & MOTOR STOP ===
+134-  String overheatComponent = '';
+135-  bool emergencyActive = false;
+136-  int emergencyTimer = 0;
+137-  int stabilityCountdown = 25; // Mandatory 25s grid/isolator/fuse stability check
+138-  int bypassRemainingSec = 0;
+139-  String pressureTripType = 'NORMAL';
+140-  String voltageFaultType = 'NORMAL';
+141-  String voltageWarningText = '';
+142-  String lastInfoNotification = '';
+143-  String criticalIncidentId = '';
+144:  bool criticalAlarmAcked = false;
+145-  String semiIncidentId = '';
+146-  bool semiAlarmAcked = false;
+147-  bool _prevSupplyHealthy = false;
+148-  String _lastTripKey = '';
+149-  int _incidentCounter = 1;
+150-  final List<String> executedSeqIds = <String>[];
+151-
+152-  // ==================== 4G MODEM (PORT 8083) & AUTO-FAILOVER ====================
+153-  CommLinkMode commLinkMode = CommLinkMode.offlineLocal;
+154-  bool modemServerRunning = false;
+--
+529-
+530-    if (hottestC >= 55.0 && highestRate >= adminThermalCriticalRate && !overheatTripped) {
+531-      overheatTripped = true;
+532-      overheatComponent = fastestId;
+533-      _tripCritical(
+534-        'THERMAL RAPID SPIKE',
+535-        '${fastestId.toUpperCase()} spiking +${highestRate.toStringAsFixed(1)}C/min @ ${hottestC.toStringAsFixed(1)}C',
+536-      );
+537-    } else if (hottestC >= adminThermalSemiC && hottestC < adminThermalCriticalC && highestRate >= 1.0 && isMotorRunning) {
+538-      autoRestartBlocked = true;
+539:      stopMotor(reason: 'THERMAL_SLOW_RISE');
+540-      _tripSemiCritical(
+541-        'THERMAL SLOW RISE TRIP',
+542-        '${fastestId.toUpperCase()} rising +${highestRate.toStringAsFixed(1)}C/min @ ${hottestC.toStringAsFixed(1)}C',
+543-      );
+544-    } else if (hottestC >= adminThermalWarnC && hottestC < adminThermalSemiC && _tickCount % 15 == 0) {
+545-      _emitInfoNotification('Thermal early warning: ${fastestId.toUpperCase()} at ${hottestC.toStringAsFixed(1)}C');
+546-    }
+547-  }
+548-
+549-  void _runOneSecondCoreTick() {
+--
+619-          reason = 'FUSE_Y_BREAK';
+620-        } else if (!fuseB && latestZmpt.vbLn < 30) {
+621-          reason = 'FUSE_B_BREAK';
+622-        } else if (!allFusesHealthy) {
+623-          reason = 'SINGLE_PHASING';
+624-        } else if (latestZmpt.reverseSequence) {
+625-          reason = 'REVERSE_SEQUENCE';
+626-        } else {
+627-          reason = latestZmpt.voltageFaultType;
+628-        }
+629:        stopMotor(reason: reason);

@@ -998,6 +998,7 @@ class Esp32S3Chip extends ChangeNotifier {
       final int targetSec = ((msg['unix_time'] ?? msg['epoch_sec']) as num).toInt();
       _clockOffsetSec = targetSec - (DateTime.now().millisecondsSinceEpoch ~/ 1000);
       addLog(LogCategory.schedule, 'ok', 'RTC clock synced (offset=${_clockOffsetSec}s)');
+      _emitNow();
     } else if (action == 'SET_PRESSURE_CONFIG' || action == 'SET_PRESSURE_LIMITS') {
       bool changed = false;
       if (msg['enabled'] is bool && msg['enabled'] != pressureProtectionEnabled) {
@@ -1065,6 +1066,9 @@ class Esp32S3Chip extends ChangeNotifier {
   }
 
   void _tripCritical(String title, String body) {
+    if (isMotorRunning) {
+      stopMotor(reason: 'CRITICAL_ALARM');
+    }
     stopMotor(reason: title);
     safetyLock = true;
     autoRestartBlocked = true;
@@ -1086,6 +1090,9 @@ class Esp32S3Chip extends ChangeNotifier {
   }
 
   void _tripSemiCritical(String title, String body) {
+    if (isMotorRunning) {
+      stopMotor(reason: 'SEMI_CRITICAL_ALARM');
+    }
     final String key = 'S:$title';
     if (_lastTripKey == key && semiIncidentId.isNotEmpty && !semiAlarmAcked) return;
     _lastTripKey = key;
