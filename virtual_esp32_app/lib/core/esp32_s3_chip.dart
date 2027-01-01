@@ -611,13 +611,13 @@ class Esp32S3Chip extends ChangeNotifier {
         String reason;
         if (!isolator) {
           reason = 'ISOLATOR_TRIP';
-        } else if (!fuseR && !fuseY && !fuseB && latestZmpt.vrLn < 30 && latestZmpt.vyLn < 30 && latestZmpt.vbLn < 30) {
+        } else if (latestZmpt.vrLn < 30 && latestZmpt.vyLn < 30 && latestZmpt.vbLn < 30) {
           reason = 'GRID_OUTAGE';
-        } else if (fuseR && latestZmpt.vrLn < 30) {
+        } else if (!fuseR && latestZmpt.vrLn < 30) {
           reason = 'FUSE_R_BREAK';
-        } else if (fuseY && latestZmpt.vyLn < 30) {
+        } else if (!fuseY && latestZmpt.vyLn < 30) {
           reason = 'FUSE_Y_BREAK';
-        } else if (fuseB && latestZmpt.vbLn < 30) {
+        } else if (!fuseB && latestZmpt.vbLn < 30) {
           reason = 'FUSE_B_BREAK';
         } else if (!allFusesHealthy) {
           reason = 'SINGLE_PHASING';
@@ -1161,7 +1161,14 @@ class Esp32S3Chip extends ChangeNotifier {
             ? voltageFaultType
             : latestZmpt.voltageFaultType;
 
-    // Priority Fault Code (0-17) — Exact mirror of NexMotor App & Backend
+    // Exact Grid-Off & Optocoupler+ZeroVolt Fuse Blown Detection
+    final bool isGridOff = latestZmpt.vrLn < 30 && latestZmpt.vyLn < 30 && latestZmpt.vbLn < 30;
+    final bool fuseRBlown = !isGridOff && !fuseR && latestZmpt.vrLn < 30;
+    final bool fuseYBlown = !isGridOff && !fuseY && latestZmpt.vyLn < 30;
+    final bool fuseBBlown = !isGridOff && !fuseB && latestZmpt.vbLn < 30;
+
+    // Priority Fault Code (0-17)
+    // Motor OFF: ONLY Critical alarms (11-14) + Grid Outage info (1) allowed.
     int faultCode = 0;
     if (emergencyActive) {
       faultCode = 14;
@@ -1171,32 +1178,34 @@ class Esp32S3Chip extends ChangeNotifier {
       faultCode = 12;
     } else if (motherboardTampered || lidScrewTampered || meshTampered) {
       faultCode = 11;
-    } else if (!fuseR) {
-      faultCode = 2;
-    } else if (!fuseY) {
-      faultCode = 3;
-    } else if (!fuseB) {
-      faultCode = 4;
-    } else if (latestZmpt.reverseSequence) {
-      faultCode = 6;
-    } else if (effectiveVoltageFault == 'OVERLOAD') {
-      faultCode = 7;
-    } else if (effectiveVoltageFault == 'DRY_RUN') {
-      faultCode = 8;
-    } else if (pressureTripType == 'HIGH_PRESSURE') {
-      faultCode = 9;
-    } else if (pressureTripType == 'LOW_PRESSURE') {
-      faultCode = 10;
-    } else if (effectiveVoltageFault == 'GRID_OUTAGE') {
+    } else if (isGridOff) {
       faultCode = 1;
-    } else if (effectiveVoltageFault == 'PHASE_FAIL') {
-      faultCode = 5;
-    } else if (effectiveVoltageFault == 'UNDER_VOLT') {
-      faultCode = 15;
-    } else if (effectiveVoltageFault == 'OVER_VOLT') {
-      faultCode = 16;
-    } else if (effectiveVoltageFault == 'UNBALANCE') {
-      faultCode = 17;
+    } else if (isMotorRunning) {
+      if (fuseRBlown) {
+        faultCode = 2;
+      } else if (fuseYBlown) {
+        faultCode = 3;
+      } else if (fuseBBlown) {
+        faultCode = 4;
+      } else if (latestZmpt.reverseSequence) {
+        faultCode = 6;
+      } else if (effectiveVoltageFault == 'OVERLOAD') {
+        faultCode = 7;
+      } else if (effectiveVoltageFault == 'DRY_RUN') {
+        faultCode = 8;
+      } else if (pressureTripType == 'HIGH_PRESSURE') {
+        faultCode = 9;
+      } else if (pressureTripType == 'LOW_PRESSURE') {
+        faultCode = 10;
+      } else if (effectiveVoltageFault == 'PHASE_FAIL') {
+        faultCode = 5;
+      } else if (effectiveVoltageFault == 'UNDER_VOLT') {
+        faultCode = 15;
+      } else if (effectiveVoltageFault == 'OVER_VOLT') {
+        faultCode = 16;
+      } else if (effectiveVoltageFault == 'UNBALANCE') {
+        faultCode = 17;
+      }
     }
 
     // 12-bit Bitmask 'm' — Exact mirror of CompactProtocolV3
@@ -1235,16 +1244,6 @@ class Esp32S3Chip extends ChangeNotifier {
       'c': stabilityCountdown,
       'r': activeRssi,
       'b': batteryPercent,
-      'bv': double.parse(batteryVoltage.toStringAsFixed(2)),
-      'schedule_active': motorScheduleActive || dailyWindowEnabled,
-      'schedule_remaining_seconds': motorScheduleRemainingSec,
-      'schedule_duration_minutes': motorScheduleTotalSec ~/ 60,
-      'schedule_window_start': dailyWindowEnabled
-          ? '${(dailyStartMin ~/ 60).toString().padLeft(2, '0')}:${(dailyStartMin % 60).toString().padLeft(2, '0')}'
-          : '00:00',
-      'schedule_window_end': dailyWindowEnabled
-          ? '${(dailyEndMin ~/ 60).toString().padLeft(2, '0')}:${(dailyEndMin % 60).toString().padLeft(2, '0')}'
-          : '23:59',
     };
 
     if (includeGps && modemGpsFix && (modemLat != 0.0 || modemLon != 0.0)) {
@@ -1252,6 +1251,9 @@ class Esp32S3Chip extends ChangeNotifier {
         double.parse(modemLat.toStringAsFixed(5)),
         double.parse(modemLon.toStringAsFixed(5)),
       ];
+    }
+    if (motorScheduleActive || dailyWindowEnabled) {
+      packet['s'] = <int>[motorScheduleRemainingSec, motorScheduleTotalSec ~/ 60];
     }
     if (cmd != null) packet['cmd'] = cmd;
     if (incidentId != null && incidentId.isNotEmpty) {
