@@ -75,7 +75,7 @@ class Esp32S3Chip extends ChangeNotifier {
   double adminUnbalanceWarnPct = 6.0;
   double adminThermalWarnC = 50.0;
   double adminThermalSemiC = 60.0;
-  double adminThermalCriticalC = 70.0;
+  double adminThermalCriticalC = 75.0;
   double adminThermalCriticalRate = 5.0; // degC/min >= 55C
   int adminStabilityDurationSec = 25;
   int adminEstopCooldownSec = 300;
@@ -141,10 +141,14 @@ class Esp32S3Chip extends ChangeNotifier {
   String voltageWarningText = '';
   String lastInfoNotification = '';
   String criticalIncidentId = '';
+  String criticalAlarmId = '';
   bool criticalAlarmAcked = false;
   String semiIncidentId = '';
+  String semiAlarmId = '';
   bool semiAlarmAcked = false;
+  final List<String> ackedIncidentIds = <String>[];
   bool _prevSupplyHealthy = false;
+  bool _prevGridOff = false;
   String _lastTripKey = '';
   String _lastCriticalTripKey = '';
   String _lastSemiTripKey = '';
@@ -490,36 +494,45 @@ class Esp32S3Chip extends ChangeNotifier {
   void _evaluateImmediateSafety() {
     if (!adminMaintenanceMode) {
       if (lidScrewTampered) {
-        _tripCritical('LID SCREW TAMPER', 'GPIO8-11 cover limit switch opened!');
+        _tripCritical('LID_TAMPER', 'GPIO8-11 cover limit switch opened!');
       } else if (meshTampered) {
-        _tripCritical('COPPER MESH CUT', 'GPIO12 motherboard security mesh severed!');
+        _tripCritical('MESH_TAMPER', 'GPIO12 motherboard security mesh severed!');
       } else if (!cableIntact) {
-        _tripCritical('SUBMERSIBLE CABLE CUT', 'GPIO13 motor cable loop broken!');
+        _tripCritical('CABLE_CUT', 'GPIO13 motor cable loop broken!');
       }
     }
 
     final String hottestId = maxTempComponentId;
     final double hottestC = tempCForChannel(hottestId);
-    if (hottestC >= adminThermalCriticalC && !overheatTripped) {
+    if (hottestC > adminThermalCriticalC && !overheatTripped) {
       overheatTripped = true;
       overheatComponent = hottestId;
       _tripCritical(
-        'THERMAL OVERHEAT TRIP',
-        '${hottestId.toUpperCase()} reached ${hottestC.toStringAsFixed(1)}C (>=${adminThermalCriticalC.toInt()}C)',
+        'OVERHEAT_CRITICAL',
+        '${hottestId.toUpperCase()} reached ${hottestC.toStringAsFixed(1)}C (>${adminThermalCriticalC.toInt()}C)',
       );
-    } else if (overheatTripped && hottestC < (adminThermalWarnC - 5.0)) {
+    } else if (overheatTripped && hottestC <= (adminThermalCriticalC - 5.0)) {
       overheatTripped = false;
       overheatComponent = '';
     }
     final bool anyPhysicalCritical =
         (!adminMaintenanceMode && (lidScrewTampered || meshTampered || !cableIntact)) ||
         overheatTripped;
-    if (!anyPhysicalCritical && !emergencyActive && (safetyLock || _lastCriticalTripKey.isNotEmpty || criticalAlarmAcked)) {
-      safetyLock = false;
-      criticalAlarmAcked = false;
-      criticalIncidentId = '';
-      _lastCriticalTripKey = '';
-      _commitNvs('critical_cleared');
+    // Keep criticalIncidentId alive if UNACKED even after physical fault clears, so App ACK button stays visible.
+    // Clear lock & incident once physical fault is gone AND alarm was ACKed (or no incident pending).
+    if (!anyPhysicalCritical && !emergencyActive) {
+      if (criticalIncidentId.isEmpty || criticalAlarmAcked) {
+        if (safetyLock || _lastCriticalTripKey.isNotEmpty || criticalAlarmAcked || criticalIncidentId.isNotEmpty) {
+          safetyLock = false;
+          criticalAlarmAcked = false;
+          criticalIncidentId = '';
+          criticalAlarmId = '';
+          _lastCriticalTripKey = '';
+          _commitNvs('critical_cleared');
+        }
+      } else if (safetyLock) {
+        safetyLock = false;
+      }
     }
     _syncOutputPins();
   }
@@ -545,23 +558,7 @@ class Esp32S3Chip extends ChangeNotifier {
     maxThermalRiseRateCPerMin = double.parse(highestRate.toStringAsFixed(1));
     final double hottestC = tempCForChannel(fastestId);
 
-    if (hottestC >= 55.0 && highestRate >= adminThermalCriticalRate && !overheatTripped) {
-      overheatTripped = true;
-      overheatComponent = fastestId;
-      _tripCritical(
-        'THERMAL RAPID SPIKE',
-        '${fastestId.toUpperCase()} spiking +${highestRate.toStringAsFixed(1)}C/min @ ${hottestC.toStringAsFixed(1)}C',
-      );
-    } else if (hottestC >= adminThermalSemiC && hottestC < adminThermalCriticalC && highestRate >= 1.0 && isMotorRunning) {
-      autoRestartBlocked = true;
-      stopMotor(reason: 'THERMAL_SLOW_RISE');
-      _tripSemiCritical(
-        'THERMAL SLOW RISE TRIP',
-        '${fastestId.toUpperCase()} rising +${highestRate.toStringAsFixed(1)}C/min @ ${hottestC.toStringAsFixed(1)}C',
-      );
-    } else if (hottestC >= adminThermalWarnC && hottestC < adminThermalSemiC && _tickCount % 15 == 0) {
-      _emitInfoNotification('Thermal early warning: ${fastestId.toUpperCase()} at ${hottestC.toStringAsFixed(1)}C');
-    }
+    // Thermal Critical triggers strictly above adminThermalCriticalC (75C) inside _evaluateImmediateSafety().
   }
 
   void _runOneSecondCoreTick() {
@@ -619,6 +616,18 @@ class Esp32S3Chip extends ChangeNotifier {
     _evaluateImmediateSafety();
     _evaluateThermalRateOfRise();
 
+    // Grid ON/OFF transition -> Normal Notification (suppressed if any Critical/Semi alarm active)
+    final bool isGridOffNow = latestZmpt.voltageFaultType == 'GRID_OUTAGE' ||
+        (latestZmpt.vrLn < 30 && latestZmpt.vyLn < 30 && latestZmpt.vbLn < 30);
+    if (_tickCount > 1 && isGridOffNow != _prevGridOff) {
+      if (isGridOffNow) {
+        _emitNormalNotification('GRID_OFF', '3-phase grid power supply went OFF.');
+      } else {
+        _emitNormalNotification('GRID_ON', '3-phase grid power supply restored.');
+      }
+    }
+    _prevGridOff = isGridOffNow;
+
     // 25-Second Mandatory Grid/Isolator/Fuse Stability Check
     final bool supplyOk = isSupplyHealthy;
     if (!supplyOk) {
@@ -626,15 +635,13 @@ class Esp32S3Chip extends ChangeNotifier {
         _emitInfoNotification('Grid/Supply fault detected — stability guard armed (${adminStabilityDurationSec}s)');
       }
       stabilityCountdown = adminStabilityDurationSec;
+      // Semi-Critical supply alarms fire STRICTLY when Motor was ON
       if (isMotorRunning) {
-        final bool isGridOutage =
-            latestZmpt.voltageFaultType == 'GRID_OUTAGE' ||
-            (latestZmpt.vrLn < 30 && latestZmpt.vyLn < 30 && latestZmpt.vbLn < 30);
         String reason;
-        if (isGridOutage) {
+        if (isGridOffNow) {
           reason = 'GRID_OUTAGE';
         } else if (!isolator) {
-          reason = 'ISOLATOR_TRIP';
+          reason = 'ISOLATOR_OFF';
         } else if (!fuseR && latestZmpt.vrLn < 30) {
           reason = 'FUSE_R_BREAK';
         } else if (!fuseY && latestZmpt.vyLn < 30) {
@@ -642,19 +649,19 @@ class Esp32S3Chip extends ChangeNotifier {
         } else if (!fuseB && latestZmpt.vbLn < 30) {
           reason = 'FUSE_B_BREAK';
         } else if (!allFusesHealthy) {
-          reason = 'SINGLE_PHASING';
+          reason = 'PHASE_FAIL';
         } else if (latestZmpt.reverseSequence) {
           reason = 'REVERSE_SEQUENCE';
         } else {
           reason = latestZmpt.voltageFaultType;
         }
-        stopMotor(reason: reason);
+        stopMotor(reason: reason, suppressNormalNotif: true);
         if (reason == 'GRID_OUTAGE') {
           _emitInfoNotification('Grid power lost — motor safely paused');
         } else {
           _tripSemiCritical(
             reason,
-            latestZmpt.voltageWarningText.isNotEmpty ? latestZmpt.voltageWarningText : 'Supply interrupted ($reason)',
+            latestZmpt.voltageWarningText.isNotEmpty ? latestZmpt.voltageWarningText : 'Supply fault while motor running ($reason)',
           );
         }
       }
@@ -687,8 +694,8 @@ class Esp32S3Chip extends ChangeNotifier {
         autoRestartBlocked = true;
         voltageFaultType = 'OVERLOAD';
         voltageWarningText = 'OVERLOAD TRIP (${currentAmps.toStringAsFixed(1)}A > ${adminOverloadAmps}A)';
-        stopMotor(reason: 'OVERLOAD');
-        _tripSemiCritical('OVERLOAD TRIP', voltageWarningText);
+        stopMotor(reason: 'OVERLOAD', suppressNormalNotif: true);
+        _tripSemiCritical('OVERLOAD', voltageWarningText);
       } else if (currentAmps < adminDryRunAmps) {
         _dryRunDebounceTicks++;
         if (_dryRunDebounceTicks >= 2) {
@@ -696,8 +703,8 @@ class Esp32S3Chip extends ChangeNotifier {
           autoRestartBlocked = true;
           voltageFaultType = 'DRY_RUN';
           voltageWarningText = 'DRY RUN TRIP (${currentAmps.toStringAsFixed(1)}A < ${adminDryRunAmps}A)';
-          stopMotor(reason: 'DRY_RUN');
-          _tripSemiCritical('DRY RUN TRIP', voltageWarningText);
+          stopMotor(reason: 'DRY_RUN', suppressNormalNotif: true);
+          _tripSemiCritical('DRY_RUN', voltageWarningText);
         }
       } else {
         _dryRunDebounceTicks = 0;
@@ -705,15 +712,15 @@ class Esp32S3Chip extends ChangeNotifier {
         if (pressurePsi > maxPsi) {
           autoRestartBlocked = true;
           pressureTripType = 'HIGH_PRESSURE';
-          stopMotor(reason: 'HIGH_PRESSURE');
-          _tripSemiCritical('HIGH PRESSURE TRIP', '${pressurePsi.toStringAsFixed(1)} PSI > $maxPsi PSI');
+          stopMotor(reason: 'HIGH_PRESSURE', suppressNormalNotif: true);
+          _tripSemiCritical('HIGH_PRESSURE', '${pressurePsi.toStringAsFixed(1)} PSI > $maxPsi PSI');
         } else if (bypassRemainingSec > 0) {
           bypassRemainingSec--;
         } else if (pressurePsi <= minPsi) {
           autoRestartBlocked = true;
           pressureTripType = 'LOW_PRESSURE';
-          stopMotor(reason: 'LOW_PRESSURE');
-          _tripSemiCritical('LOW PRESSURE TRIP', '${pressurePsi.toStringAsFixed(1)} PSI <= $minPsi PSI');
+          stopMotor(reason: 'LOW_PRESSURE', suppressNormalNotif: true);
+          _tripSemiCritical('LOW_PRESSURE', '${pressurePsi.toStringAsFixed(1)} PSI <= $minPsi PSI');
         }
         }
       }
@@ -751,9 +758,11 @@ class Esp32S3Chip extends ChangeNotifier {
         pressureTripType == 'NORMAL' &&
         voltageFaultType != 'OVERLOAD' &&
         voltageFaultType != 'DRY_RUN' &&
-        (_lastSemiTripKey.isNotEmpty || semiAlarmAcked)) {
+        (semiIncidentId.isEmpty || semiAlarmAcked) &&
+        (_lastSemiTripKey.isNotEmpty || semiAlarmAcked || semiIncidentId.isNotEmpty)) {
       _lastSemiTripKey = '';
       semiIncidentId = '';
+      semiAlarmId = '';
       semiAlarmAcked = false;
       _commitNvs('semi_cleared');
     }
@@ -785,8 +794,8 @@ class Esp32S3Chip extends ChangeNotifier {
 
       if (quotaDone) {
         if (isMotorRunning && runSource == MotorRunSource.dailyWindow) {
-          stopMotor(reason: 'DAILY_QUOTA_COMPLETE');
-          _emitInfoNotification('Daily Window run quota completed');
+          stopMotor(reason: 'DAILY_QUOTA_COMPLETE', suppressNormalNotif: true);
+          _emitNormalNotification('SCHEDULE_COMPLETED', 'Daily Window run quota completed.');
         }
       } else if (shouldRunDaily) {
         if (!supplyOk) {
@@ -813,10 +822,10 @@ class Esp32S3Chip extends ChangeNotifier {
         motorScheduleActive = false;
         motorScheduleTotalSec = 0;
         if (isMotorRunning && runSource == MotorRunSource.motorSchedule) {
-          stopMotor(reason: 'SCHEDULE_COMPLETE');
+          stopMotor(reason: 'SCHEDULE_COMPLETE', suppressNormalNotif: true);
         }
         _commitNvs('schedule_complete');
-        _emitInfoNotification('Motor Schedule completed');
+        _emitNormalNotification('SCHEDULE_COMPLETED', 'Scheduled motor run completed.');
         _emitNow();
       } else if (supplyOk && stabilityCountdown == 0 && !safetyLock && !emergencyActive && !autoRestartBlocked) {
         if (!isMotorRunning) {
@@ -853,7 +862,8 @@ class Esp32S3Chip extends ChangeNotifier {
       return false;
     }
     if (pressureProtectionEnabled && pressurePsi > maxPsi) {
-      _tripSemiCritical('HIGH PRESSURE BLOCK', 'Pre-start ${pressurePsi.toStringAsFixed(1)} > $maxPsi PSI');
+      // Motor OFF: Safety Banner only — NEVER trigger Semi-Critical alarm!
+      addLog(LogCategory.safety, 'warn', 'START blocked (${source.name}): High pressure ${pressurePsi.toStringAsFixed(1)} > $maxPsi PSI');
       return false;
     }
 
@@ -863,24 +873,25 @@ class Esp32S3Chip extends ChangeNotifier {
     pressureTripType = 'NORMAL';
     voltageFaultType = 'NORMAL';
     voltageWarningText = '';
-    semiIncidentId = '';
-    semiAlarmAcked = false;
-    _lastSemiTripKey = '';
     bypassRemainingSec = pressureProtectionEnabled ? (bypassMinutes * 60) : 0;
     _syncOutputPins();
     addLog(LogCategory.safety, 'ok', 'GPIO21 RELAY HIGH (${source.name}) | bypass=${bypassRemainingSec}s');
-    _emitNow();
+    _emitNormalNotification('MOTOR_STARTED', 'Motor started (${source.name}).');
     return true;
   }
 
-  void stopMotor({String reason = 'MANUAL'}) {
+  void stopMotor({String reason = 'MANUAL', bool suppressNormalNotif = false}) {
     if (!isMotorRunning) return;
     isMotorRunning = false;
     runSource = MotorRunSource.none;
     bypassRemainingSec = 0;
     _syncOutputPins();
     addLog(LogCategory.safety, 'info', 'GPIO21 RELAY LOW ($reason)');
-    _emitNow();
+    if (suppressNormalNotif) {
+      _emitNow();
+    } else {
+      _emitNormalNotification('MOTOR_STOPPED', 'Motor stopped ($reason).');
+    }
   }
 
   void triggerEmergencyStop({String source = 'E_STOP'}) {
@@ -917,8 +928,10 @@ class Esp32S3Chip extends ChangeNotifier {
     voltageFaultType = 'NORMAL';
     voltageWarningText = '';
     criticalIncidentId = '';
+    criticalAlarmId = '';
     criticalAlarmAcked = false;
     semiIncidentId = '';
+    semiAlarmId = '';
     semiAlarmAcked = false;
     _lastTripKey = '';
     _lastCriticalTripKey = '';
@@ -1006,6 +1019,7 @@ class Esp32S3Chip extends ChangeNotifier {
         motorScheduleRemainingSec = mins * 60;
         autoRestartBlocked = false;
         _commitNvs('motor_schedule');
+        _emitNormalNotification('SCHEDULE_STARTED', 'Motor schedule started for $mins min.');
       }
     } else if (action == 'SET_DAILY_WINDOW') {
       dailyWindowEnabled = msg['enabled'] == true;
@@ -1019,6 +1033,7 @@ class Esp32S3Chip extends ChangeNotifier {
         addLog(LogCategory.schedule, 'info', 'Auto Rocker turned OFF & locked for Daily Window');
       }
       _commitNvs('daily_window');
+      if (dailyWindowEnabled) _emitNormalNotification('SCHEDULE_STARTED', 'Daily window schedule activated.');
     } else if (action == 'SET_WINDOW_SCHEDULE') {
       if (msg['unix_time'] is num) {
         final int targetSec = (msg['unix_time'] as num).toInt();
@@ -1058,6 +1073,7 @@ class Esp32S3Chip extends ChangeNotifier {
         addLog(LogCategory.schedule, 'ok', 'Motor Schedule set: ${durMin}m (Grid-fail pause active)');
       }
       _commitNvs('daily_window');
+      if (dailyWindowEnabled || motorScheduleActive) _emitNormalNotification('SCHEDULE_STARTED', 'Motor schedule activated.');
     } else if (action == 'CANCEL_SCHEDULE') {
       motorScheduleActive = false;
       motorScheduleRemainingSec = 0;
@@ -1080,8 +1096,12 @@ class Esp32S3Chip extends ChangeNotifier {
       }
       if (msg['min_psi'] is num) { minPsi = (msg['min_psi'] as num).toDouble().clamp(0.0, 150.0); changed = true; }
       if (msg['max_psi'] is num) { maxPsi = (msg['max_psi'] as num).toDouble().clamp(0.0, 150.0); changed = true; }
+      if (maxPsi < minPsi) { maxPsi = minPsi; changed = true; }
       if (msg['bypass_minutes'] is num) { bypassMinutes = (msg['bypass_minutes'] as num).toInt().clamp(5, 30); changed = true; }
-      if (changed) _commitNvs('pressure_config');
+      if (changed) {
+        _commitNvs('pressure_config');
+        addLog(LogCategory.safety, 'ok', 'Pressure limits synced: enabled=$pressureProtectionEnabled, min=$minPsi, max=$maxPsi PSI');
+      }
     } else if (action == 'SET_SECURITY_PIN' && msg['pin'] != null) {
       final String nextPin = msg['pin'].toString().trim();
       if (nextPin.isNotEmpty && nextPin != securityPin) { securityPin = nextPin; _commitNvs('security_pin'); }
@@ -1104,19 +1124,39 @@ class Esp32S3Chip extends ChangeNotifier {
       if (msg['maintenance_mode'] is bool) adminMaintenanceMode = msg['maintenance_mode'] == true;
       _commitNvs('admin_config');
     } else if (action == 'ACK_CRITICAL' || action == 'DISMISS_ALARM') {
-      final String ackInc = msg['incident_id']?.toString() ?? '';
+      final String ackInc = (msg['incident_id'] ?? criticalIncidentId).toString();
+      final String ackAlarm = (msg['alarm_id'] ?? criticalAlarmId).toString();
+      _recordAckedIncident(ackInc);
       criticalAlarmAcked = true;
-      addLog(LogCategory.safety, 'ok', 'Critical siren ACKed [id=$ackInc] (Safety Lock stays latched)');
+      final bool anyPhysicalCritical =
+          (!adminMaintenanceMode && (lidScrewTampered || meshTampered || !cableIntact)) ||
+          overheatTripped;
+      if (!anyPhysicalCritical) {
+        safetyLock = false;
+        criticalIncidentId = '';
+        criticalAlarmId = '';
+        criticalAlarmAcked = false;
+        _lastCriticalTripKey = '';
+      }
+      addLog(LogCategory.safety, 'ok', 'Critical ACKed [alarm=$ackAlarm | inc=$ackInc]');
       _commitNvs('ack_critical');
     } else if (action == 'ACK_SEMI_CRITICAL') {
-      final String ackInc = msg['incident_id']?.toString() ?? '';
+      final String ackInc = (msg['incident_id'] ?? semiIncidentId).toString();
+      final String ackAlarm = (msg['alarm_id'] ?? semiAlarmId).toString();
+      _recordAckedIncident(ackInc);
       semiAlarmAcked = true;
       autoRestartBlocked = false;
       pressureTripType = 'NORMAL';
       if (voltageFaultType == 'OVERLOAD' || voltageFaultType == 'DRY_RUN') {
         voltageFaultType = 'NORMAL'; voltageWarningText = '';
       }
-      addLog(LogCategory.safety, 'ok', 'Semi-critical ACKed [id=$ackInc]');
+      if (isSupplyHealthy) {
+        semiIncidentId = '';
+        semiAlarmId = '';
+        semiAlarmAcked = false;
+        _lastSemiTripKey = '';
+      }
+      addLog(LogCategory.safety, 'ok', 'Semi-critical ACKed [alarm=$ackAlarm | inc=$ackInc]');
       _commitNvs('ack_semi');
     } else if (action == 'GET_LOCATION') {
       final Map<String, dynamic> gpsPkt = <String, dynamic>{
@@ -1140,43 +1180,85 @@ class Esp32S3Chip extends ChangeNotifier {
     lastInfoNotification = msg;
   }
 
-  void _tripCritical(String title, String body) {
-    if (isMotorRunning) {
-      stopMotor(reason: title);
+  bool get hasActiveAlarm =>
+      (criticalIncidentId.isNotEmpty && !criticalAlarmAcked) ||
+      (semiIncidentId.isNotEmpty && !semiAlarmAcked);
+
+  void _recordAckedIncident(String incId) {
+    if (incId.isEmpty) return;
+    if (!ackedIncidentIds.contains(incId)) {
+      ackedIncidentIds.add(incId);
+      if (ackedIncidentIds.length > 24) ackedIncidentIds.removeAt(0);
     }
-    safetyLock = true;
-    autoRestartBlocked = true;
-    _syncOutputPins();
-    final String key = 'C:$title';
-    if (_lastCriticalTripKey == key && criticalIncidentId.isNotEmpty) return;
-    _lastCriticalTripKey = key;
-    _lastTripKey = key;
-    criticalIncidentId = 'crit_${DateTime.now().millisecondsSinceEpoch}_${_incidentCounter++}';
-    criticalAlarmAcked = false;
-    _commitNvs('critical_trip');
-    addLog(LogCategory.safety, 'error', 'CRITICAL: $title -> $body');
+  }
+
+  void _emitNormalNotification(String eventCode, String body) {
+    lastInfoNotification = body;
+    // Rule: Normal notifications NEVER sent while Critical or Semi-Critical alarm is active
+    if (hasActiveAlarm) {
+      _emitNow();
+      return;
+    }
+    final String incId = 'norm_${DateTime.now().millisecondsSinceEpoch}_${_incidentCounter++}';
     final Map<String, dynamic> pkt = _buildTelemetryPacket(
-      cmd: 'CRITICAL_ALARM', fault: title, body: body, incidentId: criticalIncidentId,
+      cmd: 'NORMAL_NOTIFICATION',
+      fault: eventCode,
+      alarmId: eventCode,
+      body: body,
+      incidentId: incId,
     );
     latestTelemetry = pkt;
     _dispatchTelemetry(pkt);
     notifyListeners();
   }
 
-  void _tripSemiCritical(String title, String body) {
+  void _tripCritical(String alarmCode, String body) {
     if (isMotorRunning) {
-      stopMotor(reason: title);
+      stopMotor(reason: alarmCode, suppressNormalNotif: true);
     }
-    final String key = 'S:$title';
+    safetyLock = true;
+    autoRestartBlocked = true;
+    _syncOutputPins();
+    final String key = 'C:$alarmCode';
+    if (_lastCriticalTripKey == key && criticalIncidentId.isNotEmpty) return;
+    _lastCriticalTripKey = key;
+    _lastTripKey = key;
+    criticalAlarmId = alarmCode;
+    criticalIncidentId = 'crit_${DateTime.now().millisecondsSinceEpoch}_${_incidentCounter++}';
+    criticalAlarmAcked = false;
+    _commitNvs('critical_trip');
+    addLog(LogCategory.safety, 'error', 'CRITICAL: $alarmCode -> $body');
+    final Map<String, dynamic> pkt = _buildTelemetryPacket(
+      cmd: 'CRITICAL_ALARM',
+      fault: alarmCode,
+      alarmId: alarmCode,
+      body: body,
+      incidentId: criticalIncidentId,
+    );
+    latestTelemetry = pkt;
+    _dispatchTelemetry(pkt);
+    notifyListeners();
+  }
+
+  void _tripSemiCritical(String alarmCode, String body) {
+    if (isMotorRunning) {
+      stopMotor(reason: alarmCode, suppressNormalNotif: true);
+    }
+    final String key = 'S:$alarmCode';
     if (_lastSemiTripKey == key && semiIncidentId.isNotEmpty) return;
     _lastSemiTripKey = key;
     _lastTripKey = key;
+    semiAlarmId = alarmCode;
     semiIncidentId = 'semi_${DateTime.now().millisecondsSinceEpoch}_${_incidentCounter++}';
     semiAlarmAcked = false;
     _commitNvs('semi_trip');
-    addLog(LogCategory.safety, 'warn', 'SEMI-CRITICAL: $title -> $body');
+    addLog(LogCategory.safety, 'warn', 'SEMI-CRITICAL: $alarmCode -> $body');
     final Map<String, dynamic> pkt = _buildTelemetryPacket(
-      cmd: 'SEMI_CRITICAL_ALARM', fault: title, body: body, incidentId: semiIncidentId,
+      cmd: 'SEMI_CRITICAL_ALARM',
+      fault: alarmCode,
+      alarmId: alarmCode,
+      body: body,
+      incidentId: semiIncidentId,
     );
     latestTelemetry = pkt;
     _dispatchTelemetry(pkt);
@@ -1244,7 +1326,7 @@ class Esp32S3Chip extends ChangeNotifier {
   }
 
   Map<String, dynamic> _buildTelemetryPacket({
-    String? cmd, String? fault, String? body, String? incidentId, bool includeGps = false,
+    String? cmd, String? fault, String? alarmId, String? body, String? incidentId, bool includeGps = false,
   }) {
     final String effectiveVoltageFault =
         (voltageFaultType == 'OVERLOAD' || voltageFaultType == 'DRY_RUN')
@@ -1303,7 +1385,8 @@ class Esp32S3Chip extends ChangeNotifier {
     if (isMotorRunning) mask |= (1 << 0);
     if (autoMode) mask |= (1 << 1);
     if (latestZmpt.isGridHealthy) mask |= (1 << 2);
-    if (safetyLock || (faultCode != 0 && faultCode != 1) || !isolator) mask |= (1 << 3);
+    final bool motorOffHighPressure = !isMotorRunning && pressureProtectionEnabled && pressurePsi > maxPsi;
+    if (safetyLock || (faultCode != 0 && faultCode != 1) || !isolator || motorOffHighPressure) mask |= (1 << 3);
     if (emergencyActive) mask |= (1 << 4);
     if (motherboardTampered || lidScrewTampered || meshTampered) mask |= (1 << 5);
     if (!cableIntact) mask |= (1 << 6);
@@ -1373,7 +1456,9 @@ class Esp32S3Chip extends ChangeNotifier {
     } else if (effectiveVoltageFault == 'UNBALANCE') {
       lockReasons.add('Voltage Unbalance');
     }
-    if (pressureTripType == 'HIGH_PRESSURE') lockReasons.add('High Water Pressure');
+    if (pressureTripType == 'HIGH_PRESSURE' || motorOffHighPressure) {
+      lockReasons.add('High Water Pressure (${pressurePsi.toStringAsFixed(0)} > ${maxPsi.toInt()} PSI)');
+    }
     if (pressureTripType == 'LOW_PRESSURE') lockReasons.add('Low Water Pressure');
 
     packet['ack'] = (criticalAlarmAcked ? 1 : 0) | (semiAlarmAcked ? 2 : 0);
@@ -1383,6 +1468,9 @@ class Esp32S3Chip extends ChangeNotifier {
     }
     if (criticalIncidentId.isNotEmpty) packet['cid'] = criticalIncidentId;
     if (semiIncidentId.isNotEmpty) packet['sid'] = semiIncidentId;
+    final String activeAid = criticalAlarmId.isNotEmpty ? criticalAlarmId : semiAlarmId;
+    if (activeAid.isNotEmpty) packet['aid'] = activeAid;
+    packet['pl'] = <int>[minPsi.round(), maxPsi.round(), pressureProtectionEnabled ? 1 : 0];
     if (motorScheduleActive || dailyWindowEnabled) {
       packet['s'] = <int>[motorScheduleRemainingSec, motorScheduleTotalSec ~/ 60];
     }
@@ -1391,6 +1479,7 @@ class Esp32S3Chip extends ChangeNotifier {
     }
     if (cmd != null) packet['cmd'] = cmd;
     if (fault != null && fault.isNotEmpty) packet['fault'] = fault;
+    if (alarmId != null && alarmId.isNotEmpty) packet['alarm_id'] = alarmId;
     if (body != null && body.isNotEmpty) packet['body'] = body;
     if (incidentId != null && incidentId.isNotEmpty) {
       packet['incident_id'] = incidentId;
@@ -1426,7 +1515,7 @@ class Esp32S3Chip extends ChangeNotifier {
     pressureProtectionEnabled = true; autoMode = false; securityPin = '1234';
     adminOverloadAmps = 10.0; adminDryRunAmps = 7.0;
     adminUnderVoltLL = 340.0; adminOverVoltLL = 460.0;
-    adminThermalCriticalC = 70.0; adminStabilityDurationSec = 25;
+    adminThermalCriticalC = 75.0; adminStabilityDurationSec = 25;
     adminMaintenanceMode = false;
     totalKwh = 0.0; totalRunSeconds = 0; paired = false;
     activePartition = 'ota_0'; otaStatus = 'IDLE'; nvsWriteCount = 0;
@@ -1545,7 +1634,9 @@ class Esp32S3Chip extends ChangeNotifier {
       criticalAlarmAcked = _asBool(d['critical_alarm_acked'], false);
       semiAlarmAcked = _asBool(d['semi_alarm_acked'], false);
       criticalIncidentId = d['critical_incident_id']?.toString() ?? '';
+      criticalAlarmId = d['critical_alarm_id']?.toString() ?? '';
       semiIncidentId = d['semi_incident_id']?.toString() ?? '';
+      semiAlarmId = d['semi_alarm_id']?.toString() ?? '';
       _lastCriticalTripKey = d['last_critical_trip_key']?.toString() ?? '';
       _lastSemiTripKey = d['last_semi_trip_key']?.toString() ?? '';
       nvsWriteCount = _asInt(d['nvs_write_count'], 0);
@@ -1569,7 +1660,9 @@ class Esp32S3Chip extends ChangeNotifier {
       'critical_alarm_acked': criticalAlarmAcked,
       'semi_alarm_acked': semiAlarmAcked,
       'critical_incident_id': criticalIncidentId,
+      'critical_alarm_id': criticalAlarmId,
       'semi_incident_id': semiIncidentId,
+      'semi_alarm_id': semiAlarmId,
       'last_critical_trip_key': _lastCriticalTripKey,
       'last_semi_trip_key': _lastSemiTripKey,
       'nvs_write_count': nvsWriteCount,
