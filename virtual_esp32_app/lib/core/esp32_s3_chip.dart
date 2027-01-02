@@ -191,6 +191,7 @@ class Esp32S3Chip extends ChangeNotifier {
   int core0LoopUs = 84;
   int core1LoopUs = 212;
   int _tickCount = 0;
+  int _dryRunDebounceTicks = 0;
 
   final List<SerialLogEntry> logs = <SerialLogEntry>[];
   int _logSeq = 1;
@@ -626,11 +627,14 @@ class Esp32S3Chip extends ChangeNotifier {
       }
       stabilityCountdown = adminStabilityDurationSec;
       if (isMotorRunning) {
+        final bool isGridOutage =
+            latestZmpt.voltageFaultType == 'GRID_OUTAGE' ||
+            (latestZmpt.vrLn < 30 && latestZmpt.vyLn < 30 && latestZmpt.vbLn < 30);
         String reason;
-        if (!isolator) {
-          reason = 'ISOLATOR_TRIP';
-        } else if (latestZmpt.vrLn < 30 && latestZmpt.vyLn < 30 && latestZmpt.vbLn < 30) {
+        if (isGridOutage) {
           reason = 'GRID_OUTAGE';
+        } else if (!isolator) {
+          reason = 'ISOLATOR_TRIP';
         } else if (!fuseR && latestZmpt.vrLn < 30) {
           reason = 'FUSE_R_BREAK';
         } else if (!fuseY && latestZmpt.vyLn < 30) {
@@ -645,10 +649,14 @@ class Esp32S3Chip extends ChangeNotifier {
           reason = latestZmpt.voltageFaultType;
         }
         stopMotor(reason: reason);
-        _tripSemiCritical(
-          reason,
-          latestZmpt.voltageWarningText.isNotEmpty ? latestZmpt.voltageWarningText : 'Supply interrupted ($reason)',
-        );
+        if (reason == 'GRID_OUTAGE') {
+          _emitInfoNotification('Grid power lost — motor safely paused');
+        } else {
+          _tripSemiCritical(
+            reason,
+            latestZmpt.voltageWarningText.isNotEmpty ? latestZmpt.voltageWarningText : 'Supply interrupted ($reason)',
+          );
+        }
       }
     } else {
       if (!_prevSupplyHealthy) {
@@ -667,26 +675,33 @@ class Esp32S3Chip extends ChangeNotifier {
     // Schedule & Auto-Mode Execution (ONLY after 25s stability passes & no locks)
     _stepSchedulesAndAuto(supplyOk);
 
-    // Running Motor Protection Checks
-    if (isMotorRunning) {
+    // Running Motor Protection Checks (ONLY when grid supply is healthy)
+    if (isMotorRunning && supplyOk) {
       totalRunSeconds++;
       final double avgLL = (latestZmpt.vrLL + latestZmpt.vyLL + latestZmpt.vbLL) / 3.0;
       final double kw = (kSqrt3 * avgLL * currentAmps * 0.94) / 1000.0;
       totalKwh += kw / 3600.0;
 
       if (currentAmps > adminOverloadAmps) {
+        _dryRunDebounceTicks = 0;
         autoRestartBlocked = true;
         voltageFaultType = 'OVERLOAD';
         voltageWarningText = 'OVERLOAD TRIP (${currentAmps.toStringAsFixed(1)}A > ${adminOverloadAmps}A)';
         stopMotor(reason: 'OVERLOAD');
         _tripSemiCritical('OVERLOAD TRIP', voltageWarningText);
       } else if (currentAmps < adminDryRunAmps) {
-        autoRestartBlocked = true;
-        voltageFaultType = 'DRY_RUN';
-        voltageWarningText = 'DRY RUN TRIP (${currentAmps.toStringAsFixed(1)}A < ${adminDryRunAmps}A)';
-        stopMotor(reason: 'DRY_RUN');
-        _tripSemiCritical('DRY RUN TRIP', voltageWarningText);
-      } else if (pressureProtectionEnabled) {
+        _dryRunDebounceTicks++;
+        if (_dryRunDebounceTicks >= 2) {
+          _dryRunDebounceTicks = 0;
+          autoRestartBlocked = true;
+          voltageFaultType = 'DRY_RUN';
+          voltageWarningText = 'DRY RUN TRIP (${currentAmps.toStringAsFixed(1)}A < ${adminDryRunAmps}A)';
+          stopMotor(reason: 'DRY_RUN');
+          _tripSemiCritical('DRY RUN TRIP', voltageWarningText);
+        }
+      } else {
+        _dryRunDebounceTicks = 0;
+        if (pressureProtectionEnabled) {
         if (pressurePsi > maxPsi) {
           autoRestartBlocked = true;
           pressureTripType = 'HIGH_PRESSURE';
@@ -700,7 +715,10 @@ class Esp32S3Chip extends ChangeNotifier {
           stopMotor(reason: 'LOW_PRESSURE');
           _tripSemiCritical('LOW PRESSURE TRIP', '${pressurePsi.toStringAsFixed(1)} PSI <= $minPsi PSI');
         }
+        }
       }
+    } else {
+      _dryRunDebounceTicks = 0;
     }
 
     _syncOutputPins();
@@ -715,6 +733,9 @@ class Esp32S3Chip extends ChangeNotifier {
         modemMqttTxCount++;
         _markCloudTelemetrySent(latestTelemetry, sentGps: gpsMoved);
         onModemMqttPublish?.call(latestTelemetry);
+      }
+      if (bleClientCount > 0) {
+        onBleBroadcast?.call(latestTelemetry);
       }
     } else {
       onRadioBroadcast?.call(latestTelemetry);
@@ -1206,6 +1227,9 @@ class Esp32S3Chip extends ChangeNotifier {
     if (commLinkMode == CommLinkMode.online4g) {
       _markCloudTelemetrySent(pkt, sentGps: pkt.containsKey('g'));
       onModemMqttPublish?.call(pkt);
+      if (bleClientCount > 0) {
+        onBleBroadcast?.call(pkt);
+      }
     } else {
       onRadioBroadcast?.call(pkt);
       onBleBroadcast?.call(pkt);
@@ -1228,7 +1252,7 @@ class Esp32S3Chip extends ChangeNotifier {
             : latestZmpt.voltageFaultType;
 
     // Exact Grid-Off & Optocoupler+ZeroVolt Fuse Blown Detection
-    final bool isGridOff = latestZmpt.vrLn < 30 && latestZmpt.vyLn < 30 && latestZmpt.vbLn < 30;
+    final bool isGridOff = latestZmpt.voltageFaultType == 'GRID_OUTAGE' || (latestZmpt.vrLn < 30 && latestZmpt.vyLn < 30 && latestZmpt.vbLn < 30);
     final bool fuseRBlown = !isGridOff && !fuseR && latestZmpt.vrLn < 30;
     final bool fuseYBlown = !isGridOff && !fuseY && latestZmpt.vyLn < 30;
     final bool fuseBBlown = !isGridOff && !fuseB && latestZmpt.vbLn < 30;
@@ -1279,7 +1303,7 @@ class Esp32S3Chip extends ChangeNotifier {
     if (isMotorRunning) mask |= (1 << 0);
     if (autoMode) mask |= (1 << 1);
     if (latestZmpt.isGridHealthy) mask |= (1 << 2);
-    if (safetyLock || faultCode != 0 || !isolator) mask |= (1 << 3);
+    if (safetyLock || (faultCode != 0 && faultCode != 1) || !isolator) mask |= (1 << 3);
     if (emergencyActive) mask |= (1 << 4);
     if (motherboardTampered || lidScrewTampered || meshTampered) mask |= (1 << 5);
     if (!cableIntact) mask |= (1 << 6);
@@ -1335,7 +1359,7 @@ class Esp32S3Chip extends ChangeNotifier {
     if (fuseBBlown) lockReasons.add('B-Phase Fuse Blown');
     if (latestZmpt.reverseSequence) lockReasons.add('Reverse Phase Sequence');
     if (isGridOff) {
-      lockReasons.add('Grid Supply OFF');
+      // Grid power loss is a normal status event (f=1), never a safety lock/alarm banner
     } else if (effectiveVoltageFault == 'OVERLOAD') {
       lockReasons.add('Motor Overload Trip');
     } else if (effectiveVoltageFault == 'DRY_RUN') {
